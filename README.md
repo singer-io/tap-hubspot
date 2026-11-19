@@ -40,6 +40,25 @@ To run `tap-hubspot` with the configuration file, use this command:
 ```
 
 
+## Webhooks Journal mode (optional)
+
+The `contacts`, `companies`, `deals`, `tickets` and custom object streams can learn which records changed from HubSpot's [Webhooks Journal](https://developers.hubspot.com/docs/api-reference/latest/webhooks-journal/guide) instead of paging through every record on each sync. The changed records are still read from the endpoints the tap uses today, so the emitted records, schemas, key properties and state stay compatible.
+
+Opt in per stream with `webhooks_journal_streams`, as a JSON list or a comma-separated string. Custom object streams are listed by their stream name:
+
+```json
+{
+  "webhooks_journal_streams": ["contacts", "companies", "deals", "tickets"]
+}
+```
+
+- The tap requests a [client credentials token](https://developers.hubspot.com/docs/api-reference/latest/authentication/manage-oauth-tokens#generate-a-client-credentials-access-token) with the configured `client_id` and `client_secret` and the `developer.webhooks_journal.read` and `developer.webhooks_journal.subscriptions.write` scopes, so the OAuth app must be able to use the Webhooks Journal API.
+- The first time a stream syncs in journal mode, the tap creates an object subscription for the portal, saves the journal's latest position in the state, and then runs the stream's normal incremental sync once. Later syncs read only the journal. The stream's existing bookmark keeps advancing, so removing a stream from the list goes back to incremental polling.
+- The journal keeps changes for three days. If the saved position has aged out, the tap logs a warning, saves the latest position again and runs each journal stream's normal incremental sync once.
+- Deleted records are not emitted, as with polling, except deleted tickets, which are emitted with `archived: true` as polling does.
+- Changed companies and deals are read one request per record, like the companies sync does today. Contacts, tickets and custom objects are read 100 per batch request, or one request per record when `associations` is selected, because batch reads don't return associations.
+- If `client_id` or `client_secret` is missing, an `api_key` or `hapikey` is used, or the token request fails, the tap logs a warning and polls those streams for that sync.
+
 ## API Key Authentication (for development)
 
 As an alternative to OAuth 2.0 authentication during development, you may specify an API key (`HAPIKEY`) to authenticate with the HubSpot API. This should be used only for low-volume development work, as the [HubSpot API Usage Guidelines](https://developers.hubspot.com/apps/api_guidelines) specify that integrations should use OAuth for authentication.
