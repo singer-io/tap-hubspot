@@ -54,6 +54,10 @@ JOURNAL_OBJECT_TYPE_IDS = {"contacts": "0-1", "companies": "0-2", "deals": "0-3"
 # Filled from the schemas response when the custom object streams are set up for a sync.
 CUSTOM_OBJECT_TYPE_IDS = {}
 HYDRATION_BATCH_SIZE = 100
+# The list endpoint keys inline associations by the associated type's lowercased
+# plural form, which differs from some of the names the streams request them by.
+ASSOCIATION_RESPONSE_KEYS = {"contact": "contacts", "company": "companies",
+                             "conversations": "conversation sessions"}
 
 DEFAULT_CHUNK_SIZE = 1000 * 60 * 60 * 24
 
@@ -108,6 +112,7 @@ ENDPOINTS = {
     "companies_recent":     "/companies/v2/companies/recent/modified",
     "companies_detail":     "/companies/v2/companies/{company_id}",
     "contacts_by_company_v3": "/crm/v3/associations/company/contact/batch/read",
+    "associations_batch_read": "/crm/v3/associations/{from_type}/{to_type}/batch/read",
 
     "deals_properties":     "/properties/v1/deals/properties",
     "deals_all":            "/deals/v1/deal/paged",
@@ -1644,24 +1649,39 @@ def is_field_emitted(mdata, field_name):
         return True
     return field_mdata.get('selected') is not False and field_mdata.get('inclusion') != 'unsupported'
 
-def read_v3_records_by_id(url, params, object_ids, archived, mdata):
-    """Read v3 records by id with the params of the stream's list request, in the list endpoint's shape."""
+def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata):
+    """
+    Batch read v3 records with the properties and associations of the stream's list
+    request, and rebuild them in the list endpoint's shape. Both endpoints take
+    associations from the same first page per type (capped, in the same order),
+    so each `to` list is used as is. Ids the batch read doesn't return are skipped.
+    """
     records = []
-    if is_field_emitted(mdata, 'associations'):
-        # Batch read doesn't return associations, so read each record the way the list endpoint returns it.
-        params = {key: value for key, value in params.items() if key != 'limit'}
-        params['archived'] = archived
-        for object_id in object_ids:
-            resp = request("{}/{}".format(url, object_id), dict(params), missing_ok=True)
-            if resp is not None:
-                records.append(resp.json())
-        return records
-
     properties = [name for name in params['properties'].split(',') if name]
     for chunk in chunks(object_ids, HYDRATION_BATCH_SIZE):
         body = {'inputs': [{'id': object_id} for object_id in chunk], 'properties': properties}
         resp = post_search_endpoint(url + '/batch/read', body, params={'archived': archived})
-        records.extend(resp.json().get('results', []))
+        by_id = {record['id']: record for record in resp.json().get('results', [])}
+        found_ids = [object_id for object_id in chunk if object_id in by_id]
+
+        if found_ids and is_field_emitted(mdata, 'associations'):
+            for to_type in params['associations'].split(','):
+                assoc_url = get_url('associations_batch_read', from_type=from_type, to_type=to_type)
+                assoc_body = {'inputs': [{'id': object_id} for object_id in found_ids]}
+                for row in post_search_endpoint(assoc_url, assoc_body).json().get('results', []):
+                    record = by_id.get(str(row['from']['id']))
+                    if record is None:
+                        continue
+                    associations = {'results': row['to']}
+                    if row.get('paging'):
+                        associations['paging'] = row['paging']
+                    # The list endpoint leaves out types with no associations, and the
+                    # whole field when there are none, which the batch read matches by
+                    # returning no row for that id.
+                    key = ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)
+                    record.setdefault('associations', {})[key] = associations
+
+        records.extend(by_id[object_id] for object_id in found_ids)
     return records
 
 def read_v1_records_by_id(endpoint, id_key, object_ids):
@@ -1746,20 +1766,21 @@ def emit_journal_deals(STATE, catalog, mdata, changes, ceiling, run_schemas):
 def emit_journal_v3_stream(STATE, stream_id, catalog, mdata, changes, ceiling, run_schemas):
     if stream_id == 'contacts':
         url, params = get_url('contacts'), get_contacts_params(catalog, mdata)
-        load, stream_alias = lambda: load_schema('contacts'), catalog.get('stream_alias')
+        from_type, load, stream_alias = 'contacts', lambda: load_schema('contacts'), catalog.get('stream_alias')
     elif stream_id == 'tickets':
         url, params = get_url('tickets'), get_tickets_params(catalog, mdata)
-        load, stream_alias = lambda: load_schema('tickets'), catalog.get('stream_alias')
+        from_type, load, stream_alias = 'tickets', lambda: load_schema('tickets'), catalog.get('stream_alias')
     else:
         url = get_url("custom_objects", object_name=catalog["table_name"])
         params = get_custom_object_params(catalog, mdata)
+        from_type = "p_{}".format(catalog["table_name"])
         load, stream_alias = lambda: catalog.get('schema'), catalog.get('stream')
 
     schema = write_journal_schema(run_schemas, stream_id, load, ["id"], ["updatedAt"], catalog.get('stream_alias'))
-    records = read_v3_records_by_id(url, params, changes.upserted_ids, False, mdata)
+    records = read_v3_records_by_id(url, from_type, params, changes.upserted_ids, False, mdata)
     if stream_id == 'tickets':
         # Polling replicates deleted tickets as archived records, so read deleted ones too.
-        records += read_v3_records_by_id(url, params, changes.deleted_ids, True, mdata)
+        records += read_v3_records_by_id(url, from_type, params, changes.deleted_ids, True, mdata)
     max_modified = emit_journal_records(stream_id, records, schema, mdata, stream_alias,
                                         lambda row: utils.strptime_to_utc(row['updatedAt']))
     return advance_journal_bookmark(STATE, stream_id, 'updatedAt', max_modified, ceiling)

@@ -56,7 +56,7 @@ Opt in per stream with `webhooks_journal_streams`, as a JSON list or a comma-sep
 - The first time a stream syncs in journal mode, the tap creates an object subscription for the portal, saves the journal's latest position in the state, and then runs the stream's normal incremental sync once. Later syncs read only the journal. The stream's existing bookmark keeps advancing, so removing a stream from the list goes back to incremental polling.
 - The journal keeps changes for three days. If the saved position has aged out, the tap logs a warning, saves the latest position again and runs each journal stream's normal incremental sync once.
 - Deleted records are not emitted, as with polling, except deleted tickets, which are emitted with `archived: true` as polling does.
-- Changed companies and deals are read one request per record, like the companies sync does today. Contacts, tickets and custom objects are read 100 per batch request, or one request per record when `associations` is selected, because batch reads don't return associations.
+- Changed contacts, tickets and custom objects are read 100 per batch request, plus one associations batch request per associated object type the stream includes when `associations` is selected. Changed companies and deals are read one request per record, like the companies sync does today.
 - If `client_id` or `client_secret` is missing, an `api_key` or `hapikey` is used, or the token request fails, the tap logs a warning and polls those streams for that sync.
 
 ## API Key Authentication (for development)
