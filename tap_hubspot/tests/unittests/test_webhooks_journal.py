@@ -375,6 +375,20 @@ class TestWebhooksJournalClient(unittest.TestCase):
         self.assertEqual(kwargs["json"], {"subscriptionType": "OBJECT", "objectTypeId": "2-999",
                                           "portalId": 123, "actions": webhooks_journal.OBJECT_ACTIONS})
 
+    def test_failed_download_is_retried_and_never_logs_the_presigned_query_string(self, _sleep):
+        client = self.client()
+        url = "https://journal.example/prod/123/o1.json?X-Amz-Signature=s3cr3t"
+        client.session.get.side_effect = requests.exceptions.SSLError(
+            "Max retries exceeded with url: /prod/123/o1.json?X-Amz-Signature=s3cr3t (Caused by SSLError)")
+        with self.assertLogs("backoff", level="INFO") as logs, \
+             self.assertRaises(webhooks_journal.RetryableJournalError) as raised:
+            client.download_entry(url)
+        self.assertEqual(client.session.get.call_count, 5)
+        self.assertTrue(raised.exception.__suppress_context__)
+        self.assertIn("https://journal.example/prod/123/o1.json", str(raised.exception))
+        for message in logs.output + [str(raised.exception)]:
+            self.assertNotIn("s3cr3t", message)
+
     def test_token_auth_error_makes_the_journal_unavailable_without_retrying(self, _sleep):
         client = self.client()
         client.session.post.return_value = response(401, {"status": "BAD_CLIENT_ID"}, text="BAD_CLIENT_ID")

@@ -11,6 +11,7 @@ function that turns collapsed changes into emitted records.
 """
 import datetime
 import json
+import re
 
 import attr
 import backoff
@@ -120,6 +121,10 @@ def latest_occurred_at(events):
 def _redact_url(url):
     # Journal file URLs are presigned: the query string is a credential.
     return url.split("?", 1)[0]
+
+
+def _redact_query_strings(message):
+    return re.sub(r"\?[^\s'\")]*", "?<redacted>", message)
 
 
 def _is_journal_not_found(response):
@@ -249,7 +254,13 @@ class WebhooksJournalClient:
 
     @_retry
     def download_entry(self, url):
-        response = self.session.get(url, timeout=self.timeout)
+        try:
+            response = self.session.get(url, timeout=self.timeout)
+        except requests.exceptions.RequestException as exc:
+            # requests puts the presigned URL in its messages, which backoff and the
+            # failed sync would log, so raise without it (and without the original).
+            raise RetryableJournalError("Journal file download from {} failed: {}".format(
+                _redact_url(url), _redact_query_strings(str(exc)))) from None
         _raise_for_retryable(response, "Journal file download from {}".format(_redact_url(url)))
         if response.status_code != 200:
             raise WebhooksJournalError("Journal file download from {} failed: HTTP {}".format(
