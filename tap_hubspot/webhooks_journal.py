@@ -12,6 +12,7 @@ function that turns collapsed changes into emitted records.
 import datetime
 import json
 import re
+import time
 
 import attr
 import backoff
@@ -29,13 +30,26 @@ API_VERSION = "2027-03-beta"
 JOURNAL_URL = "{}/webhooks-journal/journal/{}".format(BASE_URL, API_VERSION)
 SUBSCRIPTIONS_URL = "{}/webhooks-journal/subscriptions/{}".format(BASE_URL, API_VERSION)
 TOKEN_URL = BASE_URL + "/oauth/2026-03/token"
-SCOPES = "developer.webhooks_journal.read developer.webhooks_journal.subscriptions.write"
+SCOPES = ("developer.webhooks_journal.read developer.webhooks_journal.subscriptions.read "
+          "developer.webhooks_journal.subscriptions.write")
 
 ENTRIES_PER_CHUNK = 100
 OBJECT_ACTIONS = ["CREATE", "UPDATE", "DELETE", "MERGE", "RESTORE"]
 HYDRATE_ACTIONS = {"CREATE", "UPDATE", "RESTORE", "MERGE"}
 JOURNAL_NOT_FOUND = "JOURNAL_NOT_FOUND"
 STATE_KEY = "webhooks_journal"
+
+SUBSCRIPTION_TYPE = "OBJECT"
+SUBSCRIPTION_ACTIVE = "ACTIVE"
+# A new or changed subscription drops (not delays) matching events until the
+# server reports it ACTIVE, so the tap waits for that before pinning or polling.
+SUBSCRIPTION_POLL_INITIAL_SECONDS = 2
+SUBSCRIPTION_POLL_MAX_SECONDS = 10
+SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS = 180
+# Some matching hosts apply a change a few seconds after the status turns ACTIVE.
+SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS = 10
+# Servers that don't report a status get a fixed wait after a write instead.
+UNCONFIRMED_SUBSCRIPTION_WAIT_SECONDS = 60
 
 
 class WebhooksJournalError(Exception):
@@ -205,11 +219,11 @@ class WebhooksJournalClient:
         return response
 
     @_retry
-    def ensure_subscription(self, object_type_id):
-        # Upserting is idempotent, so this runs every sync. No property filter
-        # means UPDATE events fire for a change to any property.
+    def upsert_subscription(self, object_type_id):
+        """Create or replace this portal's subscription for the object type and return it."""
+        # No property filter means UPDATE events fire for a change to any property.
         body = {
-            "subscriptionType": "OBJECT",
+            "subscriptionType": SUBSCRIPTION_TYPE,
             "objectTypeId": object_type_id,
             "portalId": self.portal_id,
             "actions": OBJECT_ACTIONS,
@@ -218,6 +232,22 @@ class WebhooksJournalClient:
         if response.status_code not in (200, 201):
             raise WebhooksJournalError("Creating the {} subscription failed: HTTP {} {}".format(
                 object_type_id, response.status_code, response.text))
+        subscription = response.json()
+        if not isinstance(subscription, dict) or subscription.get("id") is None:
+            raise WebhooksJournalError("Creating the {} subscription returned no id: {}".format(
+                object_type_id, response.text))
+        return subscription
+
+    @_retry
+    def get_subscription(self, subscription_id):
+        """The subscription, or None when it doesn't exist."""
+        response = self._send("GET", "{}/{}".format(SUBSCRIPTIONS_URL, subscription_id))
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise WebhooksJournalError("Reading subscription {} failed: HTTP {} {}".format(
+                subscription_id, response.status_code, response.text))
+        return response.json()
 
     @_retry
     def latest_offset(self):
@@ -290,6 +320,84 @@ def _journal_state(STATE, portal_id):
     return journal_state
 
 
+def _subscriptions(STATE, client):
+    # Only the id is stored: the server is the source of truth for the settings.
+    # State from before subscriptions were stored has none, so each is written once.
+    return _journal_state(STATE, client.portal_id).setdefault("subscriptions", {})
+
+
+def _status(subscription):
+    # Servers that predate the status field only return subscriptions in use.
+    return subscription.get("status") or SUBSCRIPTION_ACTIVE
+
+
+def _drifted(subscription, portal_id, object_type_id):
+    return (subscription.get("subscriptionType") != SUBSCRIPTION_TYPE
+            or subscription.get("objectTypeId") != object_type_id
+            or str(subscription.get("portalId")) != str(portal_id)
+            or set(subscription.get("actions") or []) != set(OBJECT_ACTIONS)
+            or bool(subscription.get("properties")))
+
+
+def _set_up_subscription(STATE, client, object_type_id):
+    """
+    Returns (subscription id, status), where a None status means the server
+    didn't say whether a write is in use yet. Writes only when the stored
+    subscription is missing, deleted or not what the tap needs, because every
+    write drops events until the server applies it.
+    """
+    subscriptions = _subscriptions(STATE, client)
+    subscription_id = subscriptions.get(object_type_id)
+    if subscription_id is not None:
+        current = client.get_subscription(subscription_id)
+        if (current is not None and not current.get("deletedAt")
+                and not _drifted(current, client.portal_id, object_type_id)):
+            return subscription_id, _status(current)
+        LOGGER.info("Webhooks Journal: subscription %s for %s is missing or changed; "
+                    "writing it again", subscription_id, object_type_id)
+    written = client.upsert_subscription(object_type_id)
+    subscriptions[object_type_id] = written["id"]
+    return written["id"], written.get("status")
+
+
+def _await_active(client, waiting):
+    """
+    Poll the subscriptions in `waiting` ({tap_stream_id: (stream, subscription id)})
+    together against one deadline. Returns the streams that didn't become ACTIVE.
+    """
+    if not waiting:
+        return []
+    waiting = dict(waiting)
+    not_active = []
+    deadline = time.monotonic() + SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS
+    interval = SUBSCRIPTION_POLL_INITIAL_SECONDS
+    any_active = False
+    while waiting:
+        time.sleep(max(min(interval, deadline - time.monotonic()), 0))
+        interval = min(interval * 2, SUBSCRIPTION_POLL_MAX_SECONDS)
+        for stream_id, (stream, subscription_id) in list(waiting.items()):
+            try:
+                current = client.get_subscription(subscription_id)
+            except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
+                LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream_id, exc)
+                not_active.append(stream)
+                del waiting[stream_id]
+                continue
+            if current is not None and _status(current) == SUBSCRIPTION_ACTIVE:
+                any_active = True
+                del waiting[stream_id]
+        if waiting and time.monotonic() >= deadline:
+            for stream_id, (stream, subscription_id) in waiting.items():
+                LOGGER.warning("Webhooks Journal: polling %s instead: subscription %s is not "
+                               "active after %d seconds", stream_id, subscription_id,
+                               SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS)
+                not_active.append(stream)
+            break
+    if any_active:
+        time.sleep(SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS)
+    return not_active
+
+
 def _pin_latest_offset(STATE, client):
     # Pinned before the backfill polls so that every change made while they run
     # is also in the journal from here on. Overlap only re-emits records.
@@ -355,20 +463,60 @@ def _consume(STATE, client, streams):
     return STATE
 
 
-def sync(STATE, client, streams):
+def _set_up_subscriptions(STATE, client, streams):
     """
-    Sync the opted-in streams from the journal. A stream whose subscription
-    can't be created is polled instead. Call client.check_available() first:
-    once this starts, journal errors fail the sync like any other API error.
+    Make sure every stream's subscription is in use before anything is pinned
+    or polled. Returns (STATE, the streams that can read the journal); the rest
+    have been polled instead.
     """
     active = []
+    waiting = {}
+    unconfirmed_since = None
+    stored_ids = dict(_subscriptions(STATE, client))
     for stream in streams:
         try:
-            client.ensure_subscription(stream.object_type_id)
-            active.append(stream)
+            subscription_id, status = _set_up_subscription(STATE, client, stream.object_type_id)
         except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
             LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id, exc)
             STATE = stream.poll(STATE)
+            continue
+        active.append(stream)
+        if status == SUBSCRIPTION_ACTIVE:
+            continue
+        # Changes made before matching uses this subscription never reach the
+        # journal, so the stream is polled again once it does. Written now so a
+        # failed run can't forget that.
+        _unmark(STATE, client, stream.tap_stream_id)
+        singer.write_state(STATE)
+        if status is None:
+            unconfirmed_since = time.monotonic()
+        else:
+            waiting[stream.tap_stream_id] = (stream, subscription_id)
+    if _subscriptions(STATE, client) != stored_ids:
+        singer.write_state(STATE)
+
+    not_active = {stream.tap_stream_id for stream in _await_active(client, waiting)}
+    if unconfirmed_since is not None:
+        remaining = unconfirmed_since + UNCONFIRMED_SUBSCRIPTION_WAIT_SECONDS - time.monotonic()
+        if remaining > 0:
+            LOGGER.info("Webhooks Journal: waiting %d seconds for subscription changes to apply",
+                        remaining)
+            time.sleep(remaining)
+    for stream in active:
+        if stream.tap_stream_id in not_active:
+            STATE = stream.poll(STATE)
+    active = [stream for stream in active if stream.tap_stream_id not in not_active]
+    return STATE, active
+
+
+def sync(STATE, client, streams):
+    """
+    Sync the opted-in streams from the journal. A stream whose subscription
+    can't be set up, or doesn't become active in time, is polled instead. Call
+    client.check_available() first: once this starts, journal errors fail the
+    sync like any other API error.
+    """
+    STATE, active = _set_up_subscriptions(STATE, client, streams)
 
     # A stream whose events weren't consumed for some offsets has to be polled
     # again before its events can be trusted.

@@ -137,8 +137,15 @@ class TestCollapseEvents(unittest.TestCase):
         self.assertEqual(list(changes), ["0-1"])
 
 
-class FakeClient:
-    """Records the order of journal calls and replays scripted journal pages."""
+PENDING = "SUBSCRIPTION_UPDATE_PENDING"
+
+
+class FakeClient:  # pylint: disable=too-many-instance-attributes
+    """
+    Records the order of journal calls, replays scripted journal pages and keeps
+    subscriptions the way the server does. A pending subscription reads as
+    pending `reads_until_active[id]` more times (default 0), then as ACTIVE.
+    """
 
     def __init__(self, log, pages=None, latest="offset-latest", portal_id=123):
         self.log = log
@@ -147,11 +154,47 @@ class FakeClient:
         self.portal_id = portal_id
         self.failing_subscriptions = set()
         self.files = {}
+        self.subscriptions = {}
+        self.write_status = "ACTIVE"
+        self.reads_until_active = {}
 
-    def ensure_subscription(self, object_type_id):
+    def subscription(self, object_type_id, subscription_id=None, **fields):
+        """Put a subscription on the fake server, as the tap would have written it."""
+        subscription_id = subscription_id or "sub-" + object_type_id
+        self.subscriptions[subscription_id] = dict({
+            "id": subscription_id, "subscriptionType": "OBJECT", "objectTypeId": object_type_id,
+            "portalId": self.portal_id, "actions": list(webhooks_journal.OBJECT_ACTIONS),
+            "properties": [], "status": "ACTIVE", "deletedAt": None}, **fields)
+        return subscription_id
+
+    def upsert_subscription(self, object_type_id):
         self.log.append(("subscribe", object_type_id))
         if object_type_id in self.failing_subscriptions:
             raise webhooks_journal.WebhooksJournalError("HTTP 403")
+        live = [sid for sid, sub in self.subscriptions.items()
+                if sub["objectTypeId"] == object_type_id and not sub["deletedAt"]]
+        subscription_id = live[0] if live else "sub-{}-{}".format(object_type_id, len(self.subscriptions))
+        self.subscription(object_type_id, subscription_id, status=self.write_status)
+        written = dict(self.subscriptions[subscription_id])
+        if self.write_status is None:
+            del written["status"]
+        return written
+
+    def get_subscription(self, subscription_id):
+        self.log.append(("read_subscription", subscription_id))
+        current = self.subscriptions.get(subscription_id)
+        if current is None:
+            return None
+        if current["status"] == PENDING:
+            remaining = self.reads_until_active.get(subscription_id, 0)
+            if remaining > 0:
+                self.reads_until_active[subscription_id] = remaining - 1
+            else:
+                current["status"] = "ACTIVE"
+        result = dict(current)
+        if result["status"] is None:
+            del result["status"]
+        return result
 
     def latest_offset(self):
         self.log.append(("latest",))
@@ -184,8 +227,39 @@ def entry(offset, url):
     return {"url": url, "currentOffset": offset, "expiresAt": "2026-11-01T11:00:00Z"}
 
 
+class FakeTime:
+    """Stands in for the time module: sleeping only advances the clock."""
+
+    def __init__(self, log=None):
+        self.now = 0.0
+        self.sleeps = []
+        self.log = log
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.log is not None:
+            self.log.append(("sleep", seconds))
+
+
+class JournalSyncTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self.time = FakeTime()
+        patcher = patch.object(webhooks_journal, "time", self.time)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recording(self, log):
+        self.time.log = log
+        return FakeClient(log)
+
+
 @patch("singer.write_state")
-class TestJournalSync(unittest.TestCase):
+class TestJournalSync(JournalSyncTestCase):
 
     def test_first_run_subscribes_then_pins_latest_then_polls_then_marks(self, _write_state):
         log = []
@@ -199,7 +273,8 @@ class TestJournalSync(unittest.TestCase):
                                ("poll", "contacts"), ("poll", "deals"),
                                ("entries_after", "offset-latest")])
         self.assertEqual(state[webhooks_journal.STATE_KEY],
-                         {"portal_id": 123, "offset": "offset-latest", "backfilled": ["contacts", "deals"]})
+                         {"portal_id": 123, "offset": "offset-latest", "backfilled": ["contacts", "deals"],
+                          "subscriptions": {"0-1": "sub-0-1-0", "0-3": "sub-0-3-1"}})
 
     def test_offset_is_written_only_after_the_chunk_is_emitted(self, write_state):
         log = []
@@ -319,6 +394,234 @@ class TestJournalSync(unittest.TestCase):
         self.assertEqual(state[webhooks_journal.STATE_KEY]["portal_id"], 123)
 
 
+def synced_state(subscriptions, backfilled):
+    return {webhooks_journal.STATE_KEY: {"portal_id": 123, "offset": "o0", "backfilled": list(backfilled),
+                                         "subscriptions": dict(subscriptions)}}
+
+
+@patch("singer.write_state")
+class TestSubscriptionSetUp(JournalSyncTestCase):
+
+    def assert_rewritten_and_polled_again(self, log, client, state):
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("subscribe", "0-1"),
+                               ("sleep", 2), ("read_subscription", "sub-0-1"),
+                               ("sleep", webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS),
+                               ("poll", "contacts"), ("entries_after", "o0")])
+        self.assertEqual(client.subscriptions["sub-0-1"]["actions"], webhooks_journal.OBJECT_ACTIONS)
+        self.assertEqual(client.subscriptions["sub-0-1"]["properties"], [])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+
+    def test_first_run_waits_for_the_new_subscription_before_pinning_and_polling(self, write_state):
+        log = []
+        client = self.recording(log)
+        client.write_status = PENDING
+        client.reads_until_active = {"sub-0-1-0": 1}
+
+        state = webhooks_journal.sync({}, client, [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("subscribe", "0-1"),
+                               ("sleep", 2), ("read_subscription", "sub-0-1-0"),
+                               ("sleep", 4), ("read_subscription", "sub-0-1-0"),
+                               ("sleep", webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS),
+                               ("latest",), ("poll", "contacts"), ("entries_after", "offset-latest")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1-0"})
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+        self.assertEqual(write_state.call_args_list[0].args[0][webhooks_journal.STATE_KEY]["subscriptions"],
+                         {"0-1": "sub-0-1-0"})
+
+    def test_unchanged_active_subscription_is_read_once_and_not_written(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1")
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("entries_after", "o0")])
+        self.assertEqual(self.time.sleeps, [])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+
+    def test_changed_actions_rewrite_the_subscription_and_poll_the_stream_again(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", actions=["CREATE", "UPDATE"])
+        client.write_status = PENDING
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assert_rewritten_and_polled_again(log, client, state)
+
+    def test_property_filter_rewrites_the_subscription_and_polls_the_stream_again(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", properties=["email"])
+        client.write_status = PENDING
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assert_rewritten_and_polled_again(log, client, state)
+
+    def test_missing_subscription_is_created_again_and_its_id_stored(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.write_status = PENDING
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-gone"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log[:2], [("read_subscription", "sub-gone"), ("subscribe", "0-1")])
+        self.assertIn(("poll", "contacts"), log)
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1-0"})
+
+    def test_deleted_subscription_is_created_again_and_its_id_stored(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", deletedAt="2026-11-19T10:00:00Z")
+        client.write_status = PENDING
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log[:2], [("read_subscription", "sub-0-1"), ("subscribe", "0-1")])
+        self.assertLess(log.index(("sleep", webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS)),
+                        log.index(("poll", "contacts")))
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1-1"})
+
+    def test_pending_subscription_found_by_reading_is_waited_for_and_polled_again(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", status=PENDING)
+        client.reads_until_active = {"sub-0-1": 1}
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-0-1"),
+                               ("sleep", 2), ("read_subscription", "sub-0-1"),
+                               ("sleep", webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS),
+                               ("poll", "contacts"), ("entries_after", "o0")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+
+    def test_pending_subscriptions_are_waited_for_together(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.write_status = PENDING
+        client.reads_until_active = {"sub-0-3-1": 2}
+
+        webhooks_journal.sync({}, client, [fake_stream(log, "contacts", "0-1"),
+                                           fake_stream(log, "deals", "0-3")])
+
+        margin = webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS
+        self.assertEqual(log[:12], [("subscribe", "0-1"), ("subscribe", "0-3"),
+                                    ("sleep", 2), ("read_subscription", "sub-0-1-0"),
+                                    ("read_subscription", "sub-0-3-1"),
+                                    ("sleep", 4), ("read_subscription", "sub-0-3-1"),
+                                    ("sleep", 8), ("read_subscription", "sub-0-3-1"),
+                                    ("sleep", margin), ("latest",), ("poll", "contacts")])
+        self.assertEqual(self.time.sleeps, [2, 4, 8, margin])
+
+    def test_poll_interval_backs_off_to_its_cap(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.write_status = PENDING
+        client.reads_until_active = {"sub-0-1-0": 5}
+
+        webhooks_journal.sync({}, client, [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(self.time.sleeps, [2, 4, 8, 10, 10, 10,
+                                            webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS])
+
+    def test_subscription_still_pending_at_the_deadline_is_polled_and_checked_next_run(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.pages = [[entry("o1", "u1")]]
+        client.files = {"u1": {"journalEvents": [event("UPDATE", 1), event("UPDATE", 2, "0-3")]}}
+        client.subscription("0-1", status=PENDING)
+        client.reads_until_active = {"sub-0-1": 1000}
+        client.subscription("0-3")
+        state = synced_state({"0-1": "sub-0-1", "0-3": "sub-0-3"}, ["contacts", "deals"])
+
+        with self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
+            state = webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1"),
+                                                          fake_stream(log, "deals", "0-3")])
+
+        self.assertIn("sub-0-1 is not active", "\n".join(logs.output))
+        self.assertEqual(self.time.now, webhooks_journal.SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS)
+        self.assertIn(("poll", "contacts"), log)
+        self.assertNotIn(("poll", "deals"), log)
+        self.assertEqual([item[1] for item in log if item[0] == "emit"], ["deals"])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["deals"])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"],
+                         {"0-1": "sub-0-1", "0-3": "sub-0-3"})
+
+    def test_subscription_that_cant_be_read_while_waiting_is_polled_instead(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", status=PENDING)
+        client.reads_until_active = {"sub-0-1": 1}
+        reads = [client.get_subscription]
+
+        def read_once_then_fail(subscription_id):
+            if not reads:
+                raise webhooks_journal.WebhooksJournalError("HTTP 403")
+            return reads.pop()(subscription_id)
+
+        client.get_subscription = read_once_then_fail
+        with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
+            state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                          [fake_stream(log, "contacts", "0-1")])
+
+        self.assertIn(("poll", "contacts"), log)
+        self.assertNotIn(("entries_after", "o0"), log)
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], [])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1"})
+
+    def test_write_without_a_status_waits_a_fixed_time_then_polls_the_stream_again(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.write_status = None
+
+        state = webhooks_journal.sync(synced_state({}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("subscribe", "0-1"),
+                               ("sleep", webhooks_journal.UNCONFIRMED_SUBSCRIPTION_WAIT_SECONDS),
+                               ("poll", "contacts"), ("entries_after", "o0")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1-0"})
+
+    def test_read_without_a_status_counts_as_active(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", status=None)
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("entries_after", "o0")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+
+    def test_state_without_stored_subscriptions_writes_each_once_then_only_reads(self, write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1")
+        state = {webhooks_journal.STATE_KEY: {"portal_id": 123, "offset": "o0", "backfilled": ["contacts"]}}
+        streams = [fake_stream(log, "contacts", "0-1")]
+
+        state = webhooks_journal.sync(state, client, streams)
+
+        self.assertEqual(log, [("subscribe", "0-1"), ("entries_after", "o0")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1"})
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["backfilled"], ["contacts"])
+        self.assertEqual(write_state.call_args.args[0][webhooks_journal.STATE_KEY]["subscriptions"],
+                         {"0-1": "sub-0-1"})
+
+        del log[:]
+        webhooks_journal.sync(state, client, streams)
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("entries_after", "o0")])
+
+
 @patch("time.sleep")
 class TestWebhooksJournalClient(unittest.TestCase):
 
@@ -368,12 +671,38 @@ class TestWebhooksJournalClient(unittest.TestCase):
 
     def test_subscription_is_upserted_for_the_portal(self, _sleep):
         client = self.client()
-        client.session.request.return_value = response(200, {"id": 1})
-        client.ensure_subscription("2-999")
+        client.session.request.return_value = response(200, {"id": 1, "status": "ACTIVE"})
+        self.assertEqual(client.upsert_subscription("2-999"), {"id": 1, "status": "ACTIVE"})
         args, kwargs = client.session.request.call_args
         self.assertEqual(args, ("POST", webhooks_journal.SUBSCRIPTIONS_URL))
         self.assertEqual(kwargs["json"], {"subscriptionType": "OBJECT", "objectTypeId": "2-999",
                                           "portalId": 123, "actions": webhooks_journal.OBJECT_ACTIONS})
+
+    def test_upserted_subscription_without_an_id_is_an_error(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(200, {})
+        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+            client.upsert_subscription("0-1")
+
+    def test_subscription_is_read_by_id(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(200, {"id": 7, "status": "ACTIVE"})
+        self.assertEqual(client.get_subscription(7), {"id": 7, "status": "ACTIVE"})
+        args, kwargs = client.session.request.call_args
+        self.assertEqual(args, ("GET", webhooks_journal.SUBSCRIPTIONS_URL + "/7"))
+        self.assertEqual(kwargs["headers"], {"Authorization": "Bearer cc-token"})
+
+    def test_missing_subscription_reads_as_none_without_retrying(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(404, {"category": "OBJECT_NOT_FOUND"})
+        self.assertIsNone(client.get_subscription(7))
+        self.assertEqual(client.session.request.call_count, 1)
+
+    def test_failed_subscription_read_is_an_error(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(403, text="MISSING_SCOPES")
+        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+            client.get_subscription(7)
 
     def test_failed_download_is_retried_and_never_logs_the_presigned_query_string(self, _sleep):
         client = self.client()
@@ -410,6 +739,14 @@ class TestWebhooksJournalClient(unittest.TestCase):
         data = client.session.post.call_args.kwargs["data"]
         self.assertEqual(data["grant_type"], "client_credentials")
         self.assertEqual(data["scope"], webhooks_journal.SCOPES)
+
+    def test_token_requests_the_scope_to_read_subscriptions_by_id(self, _sleep):
+        client = self.client()
+        client.check_available()
+        self.assertEqual(set(client.session.post.call_args.kwargs["data"]["scope"].split()),
+                         {"developer.webhooks_journal.read",
+                          "developer.webhooks_journal.subscriptions.read",
+                          "developer.webhooks_journal.subscriptions.write"})
 
 
 class JournalConfigTestCase(unittest.TestCase):

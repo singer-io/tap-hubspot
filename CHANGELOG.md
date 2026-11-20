@@ -2,6 +2,7 @@
 
 ## 4.8.0
   * Add an opt-in Webhooks Journal mode for the `contacts`, `companies`, `deals`, `tickets` and custom object streams, enabled per stream with the `webhooks_journal_streams` config. The journal tells the tap which records changed, and those records are read from the same endpoints as before, so records and state stay compatible. Syncs without the option, or with API key auth, are unchanged.
+  * Journal mode writes a stream's subscription only when it is missing or changed, and waits for HubSpot to report a written subscription as active before polling the stream, so changes made while the subscription starts matching aren't lost. This needs the `developer.webhooks_journal.subscriptions.read` scope.
 
 ## 4.7.1
   * Exclude `contact_lists` and `list_memberships` from discovery when the `contact_lists` access probe gets HTTP 403, without retrying, instead of failing discovery for every stream. A POST 403 during sync still fails the sync [SAC-32532] [#311](https://github.com/singer-io/tap-hubspot/pull/311)
