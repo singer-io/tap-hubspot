@@ -107,11 +107,13 @@ def read(stream_id, catalog, ids, max_pages):
         variants = [{**params, "archived": False}, {**params, "archived": True}]
     url = tap.get_url(stream_id)
     polled = poll_v3(url, variants, set(ids), max_pages)
-    hydrated = {row["id"]: row for row in tap.read_v3_records_by_id(url, stream_id, params, ids, False, mdata)}
+    hydrated = {row["id"]: row for row in tap.read_v3_records_by_id(url, stream_id, params, ids, False, mdata,
+                                                                     catalog["schema"])}
     if stream_id == "tickets":
         missing = [object_id for object_id in ids if object_id not in hydrated]
         hydrated.update({row["id"]: row for row in
-                         tap.read_v3_records_by_id(url, stream_id, params, missing, True, mdata)})
+                         tap.read_v3_records_by_id(url, stream_id, params, missing, True, mdata,
+                                                   catalog["schema"])})
     return polled, hydrated
 
 
