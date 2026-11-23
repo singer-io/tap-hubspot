@@ -36,8 +36,14 @@ SCOPES = ("developer.webhooks_journal.read developer.webhooks_journal.subscripti
 ENTRIES_PER_CHUNK = 100
 OBJECT_ACTIONS = ["CREATE", "UPDATE", "DELETE", "MERGE", "RESTORE"]
 HYDRATE_ACTIONS = {"CREATE", "UPDATE", "RESTORE", "MERGE"}
-JOURNAL_NOT_FOUND = "JOURNAL_NOT_FOUND"
 STATE_KEY = "webhooks_journal"
+# Kept in each stream's bookmarks, so resetting a table also makes it poll again.
+BACKFILLED_KEY = "webhooks_journal_backfilled"
+CONFIRMED_EMPTY_KEY = "confirmed_empty_at"
+
+JOURNAL_RETENTION = datetime.timedelta(days=3)
+# Allows for clock skew and the time between checking and reading.
+EMPTY_JOURNAL_SAFETY_MARGIN = datetime.timedelta(hours=12)
 
 SUBSCRIPTION_TYPE = "OBJECT"
 SUBSCRIPTION_ACTIVE = "ACTIVE"
@@ -94,14 +100,30 @@ class ObjectChanges:
     deleted_ids = attr.ib(default=attr.Factory(list))
 
 
+_EARLIEST = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+
+def parse_occurred_at(value):
+    """An occurredAt (ISO 8601, or epoch milliseconds) as a UTC datetime, or None."""
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    try:
+        if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+            return datetime.datetime.fromtimestamp(int(value) / 1000.0, datetime.timezone.utc)
+        return utils.strptime_to_utc(value)
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
 def collapse_events(events, object_type_ids):
     """
-    Reduce journal events to one change per (objectTypeId, objectId): the last
-    action wins. Returns ({object_type_id: ObjectChanges}, {bucket: count}) so
-    the caller can log every event it did not act on.
+    Reduce journal events to one change per (objectTypeId, objectId): the action
+    that occurred last wins. Returns ({object_type_id: ObjectChanges},
+    {object_type_id: newest occurredAt}, {bucket: count}) so the caller can log
+    every event it did not act on.
     """
-    last_action = {}
     counts = {"hydrate": 0, "delete": 0, "other_object_type": 0, "unrecognized": 0}
+    timed = []
     for event in events:
         action = event.get("action") if isinstance(event, dict) else None
         if action not in OBJECT_ACTIONS or "objectId" not in event or "objectTypeId" not in event:
@@ -111,10 +133,20 @@ def collapse_events(events, object_type_ids):
             counts["other_object_type"] += 1
             continue
         counts["hydrate" if action in HYDRATE_ACTIONS else "delete"] += 1
+        timed.append((parse_occurred_at(event.get("occurredAt")) or _EARLIEST, event))
+
+    # Events within a chunk are not in occurredAt order. The sort is stable, so
+    # events that occurred at the same time keep their order in the files.
+    timed.sort(key=lambda item: item[0])
+    last_action = {}
+    latest = {}
+    for occurred_at, event in timed:
         key = (event["objectTypeId"], str(event["objectId"]))
         # Re-inserting keeps the dict ordered by each object's most recent event.
         last_action.pop(key, None)
-        last_action[key] = action
+        last_action[key] = event["action"]
+        if occurred_at is not _EARLIEST:
+            latest[event["objectTypeId"]] = occurred_at
 
     changes = {}
     for (object_type_id, object_id), action in last_action.items():
@@ -123,13 +155,7 @@ def collapse_events(events, object_type_ids):
             object_changes.deleted_ids.append(object_id)
         else:
             object_changes.upserted_ids.append(object_id)
-    return changes, counts
-
-
-def latest_occurred_at(events):
-    occurred = [utils.strptime_to_utc(event["occurredAt"]) for event in events
-                if isinstance(event, dict) and event.get("occurredAt")]
-    return max(occurred) if occurred else None
+    return changes, latest, counts
 
 
 def _redact_url(url):
@@ -139,16 +165,6 @@ def _redact_url(url):
 
 def _redact_query_strings(message):
     return re.sub(r"\?[^\s'\")]*", "?<redacted>", message)
-
-
-def _is_journal_not_found(response):
-    if response.status_code != 404:
-        return False
-    try:
-        body = response.json()
-    except ValueError:
-        return False
-    return isinstance(body, dict) and str(body.get("subCategory", "")).endswith(JOURNAL_NOT_FOUND)
 
 
 def _raise_for_retryable(response, description):
@@ -269,7 +285,8 @@ class WebhooksJournalClient:
         else:
             url = "{}/batch/{}/next/{}".format(JOURNAL_URL, offset, count)
         response = self._send("GET", url, params={"installPortalId": self.portal_id})
-        if _is_journal_not_found(response):
+        # Whatever the 404 says, the offset can't be read from, and polling again is always safe.
+        if response.status_code == 404 and offset is not None:
             raise JournalOffsetNotFoundException(
                 "Journal offset {} is no longer in the journal".format(offset))
         if response.status_code != 200:
@@ -302,9 +319,11 @@ class WebhooksJournalClient:
 class JournalStream:
     tap_stream_id = attr.ib()
     object_type_id = attr.ib()
-    # (STATE) -> STATE: the stream's normal polling sync.
+    # (STATE) -> STATE: the stream's normal polling sync. Raises
+    # StreamUnavailableException when the stream can't be read (for example HTTP 403).
     poll = attr.ib()
-    # (STATE, ObjectChanges, bookmark_ceiling) -> STATE: turns changes into records.
+    # (STATE, ObjectChanges, bookmark_ceiling) -> STATE: turns changes into records. The
+    # ceiling is the newest occurredAt among the consumed events of the stream's object type.
     # Hydrates the changed ids and emits them today; may raise StreamUnavailableException.
     emit = attr.ib()
 
@@ -315,9 +334,39 @@ def _journal_state(STATE, portal_id):
         if journal_state:
             LOGGER.warning("Webhooks Journal state belongs to portal %s, not %s; starting over",
                            journal_state.get("portal_id"), portal_id)
-        journal_state = {"portal_id": portal_id, "backfilled": []}
+        journal_state = {"portal_id": portal_id}
         STATE[STATE_KEY] = journal_state
+        # A backfill only counts together with the offset pinned before it.
+        _unmark_all(STATE)
     return journal_state
+
+
+def _is_backfilled(STATE, stream_id):
+    return singer.get_bookmark(STATE, stream_id, BACKFILLED_KEY) is True
+
+
+def _mark(STATE, stream_id):
+    singer.write_bookmark(STATE, stream_id, BACKFILLED_KEY, True)
+
+
+def _unmark(STATE, stream_id):
+    STATE.get("bookmarks", {}).get(stream_id, {}).pop(BACKFILLED_KEY, None)
+
+
+def _unmark_all(STATE, keep=()):
+    for stream_id, bookmark in STATE.get("bookmarks", {}).items():
+        if stream_id not in keep and isinstance(bookmark, dict):
+            bookmark.pop(BACKFILLED_KEY, None)
+
+
+def _poll(STATE, stream):
+    """Returns (STATE, whether the stream could be read)."""
+    try:
+        return stream.poll(STATE), True
+    except StreamUnavailableException as exc:
+        # Polling logs and skips an unreadable stream, so do the same.
+        LOGGER.error("Webhooks Journal: skipping %s for this run: %s", stream.tap_stream_id, exc)
+        return STATE, False
 
 
 def _subscriptions(STATE, client):
@@ -401,62 +450,89 @@ def _await_active(client, waiting):
 def _pin_latest_offset(STATE, client):
     # Pinned before the backfill polls so that every change made while they run
     # is also in the journal from here on. Overlap only re-emits records.
+    pinned_at = utils.now()
     offset = client.latest_offset()
+    journal_state = _journal_state(STATE, client.portal_id)
     # A stored None means the journal was empty when pinned: read from the earliest entry.
-    _journal_state(STATE, client.portal_id)["offset"] = offset
+    journal_state["offset"] = offset
+    if offset is None:
+        journal_state[CONFIRMED_EMPTY_KEY] = utils.strftime(pinned_at)
+    else:
+        journal_state.pop(CONFIRMED_EMPTY_KEY, None)
     LOGGER.info("Webhooks Journal: pinned offset %s", offset)
     singer.write_state(STATE)
     return STATE
 
 
-def _backfill(STATE, client, streams):
+def _backfill(STATE, streams):
+    """
+    Poll each stream that hasn't been since the offset was pinned. Returns
+    (STATE, the streams whose changes can be read from the journal).
+    """
+    ready = []
     for stream in streams:
-        if stream.tap_stream_id in _journal_state(STATE, client.portal_id)["backfilled"]:
-            continue
-        LOGGER.info("Webhooks Journal: polling %s once before reading its changes from the journal",
-                    stream.tap_stream_id)
-        STATE = stream.poll(STATE)
-        _journal_state(STATE, client.portal_id)["backfilled"].append(stream.tap_stream_id)
+        if not _is_backfilled(STATE, stream.tap_stream_id):
+            LOGGER.info("Webhooks Journal: polling %s once before reading its changes from the journal",
+                        stream.tap_stream_id)
+            STATE, polled = _poll(STATE, stream)
+            if not polled:
+                continue
+            _mark(STATE, stream.tap_stream_id)
+            singer.write_state(STATE)
+        ready.append(stream)
+    return STATE, ready
+
+
+def _read_entries(STATE, client):
+    journal_state = _journal_state(STATE, client.portal_id)
+    if journal_state["offset"] is not None:
+        return client.entries_after(journal_state["offset"])
+
+    # Reading from the earliest entry can't tell that entries added since the
+    # journal was last seen empty have aged out, so that is tracked here.
+    confirmed_empty_at = journal_state.get(CONFIRMED_EMPTY_KEY)
+    read_at = utils.now()
+    if (confirmed_empty_at is None or read_at - utils.strptime_to_utc(confirmed_empty_at)
+            > JOURNAL_RETENTION - EMPTY_JOURNAL_SAFETY_MARGIN):
+        raise JournalOffsetNotFoundException(
+            "The journal was last seen empty at {}, so entries added since may be gone".format(
+                confirmed_empty_at))
+    entries = client.entries_after(None)
+    if not entries:
+        journal_state[CONFIRMED_EMPTY_KEY] = utils.strftime(read_at)
         singer.write_state(STATE)
-    return STATE
-
-
-def _unmark(STATE, client, stream_id):
-    backfilled = _journal_state(STATE, client.portal_id)["backfilled"]
-    if stream_id in backfilled:
-        backfilled.remove(stream_id)
+    return entries
 
 
 def _consume(STATE, client, streams):
     streams_by_type = {stream.object_type_id: stream for stream in streams}
     while streams_by_type:
-        entries = client.entries_after(_journal_state(STATE, client.portal_id)["offset"])
+        entries = _read_entries(STATE, client)
         if not entries:
             break
 
         events = []
         for entry in entries:
             events.extend(client.download_entry(entry["url"]).get("journalEvents", []))
-        changes, counts = collapse_events(events, set(streams_by_type))
+        changes, latest, counts = collapse_events(events, set(streams_by_type))
         LOGGER.info("Webhooks Journal: %d entries, events by outcome %s", len(entries), counts)
 
-        ceiling = latest_occurred_at(events)
         for object_type_id, object_changes in changes.items():
-            stream = streams_by_type.get(object_type_id)
-            if stream is None:
-                continue
+            stream = streams_by_type[object_type_id]
             try:
-                STATE = stream.emit(STATE, object_changes, ceiling)
+                STATE = stream.emit(STATE, object_changes, latest.get(object_type_id))
             except StreamUnavailableException as exc:
                 # Polling logs and skips an unreadable stream, so do the same, and
                 # poll it from its bookmark next run instead of losing these changes.
                 LOGGER.error("Webhooks Journal: skipping %s for this run: %s",
                              stream.tap_stream_id, exc)
-                _unmark(STATE, client, stream.tap_stream_id)
+                _unmark(STATE, stream.tap_stream_id)
                 del streams_by_type[object_type_id]
 
         # Only after the chunk's records are out, so a crash re-reads the chunk.
-        _journal_state(STATE, client.portal_id)["offset"] = entries[-1]["currentOffset"]
+        journal_state = _journal_state(STATE, client.portal_id)
+        journal_state["offset"] = entries[-1]["currentOffset"]
+        journal_state.pop(CONFIRMED_EMPTY_KEY, None)
         singer.write_state(STATE)
         if len(entries) < ENTRIES_PER_CHUNK:
             break
@@ -478,7 +554,7 @@ def _set_up_subscriptions(STATE, client, streams):
             subscription_id, status = _set_up_subscription(STATE, client, stream.object_type_id)
         except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
             LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id, exc)
-            STATE = stream.poll(STATE)
+            STATE, _ = _poll(STATE, stream)
             continue
         active.append(stream)
         if status == SUBSCRIPTION_ACTIVE:
@@ -486,7 +562,7 @@ def _set_up_subscriptions(STATE, client, streams):
         # Changes made before matching uses this subscription never reach the
         # journal, so the stream is polled again once it does. Written now so a
         # failed run can't forget that.
-        _unmark(STATE, client, stream.tap_stream_id)
+        _unmark(STATE, stream.tap_stream_id)
         singer.write_state(STATE)
         if status is None:
             unconfirmed_since = time.monotonic()
@@ -504,7 +580,7 @@ def _set_up_subscriptions(STATE, client, streams):
             time.sleep(remaining)
     for stream in active:
         if stream.tap_stream_id in not_active:
-            STATE = stream.poll(STATE)
+            STATE, _ = _poll(STATE, stream)
     active = [stream for stream in active if stream.tap_stream_id not in not_active]
     return STATE, active
 
@@ -520,23 +596,20 @@ def sync(STATE, client, streams):
 
     # A stream whose events weren't consumed for some offsets has to be polled
     # again before its events can be trusted.
-    journal_state = _journal_state(STATE, client.portal_id)
-    active_ids = {stream.tap_stream_id for stream in active}
-    journal_state["backfilled"] = [stream_id for stream_id in journal_state["backfilled"]
-                                   if stream_id in active_ids]
+    _unmark_all(STATE, keep={stream.tap_stream_id for stream in active})
     if not active:
         return STATE
 
-    if "offset" not in journal_state:
+    if "offset" not in _journal_state(STATE, client.portal_id):
         STATE = _pin_latest_offset(STATE, client)
-    STATE = _backfill(STATE, client, active)
+    STATE, ready = _backfill(STATE, active)
 
     try:
-        STATE = _consume(STATE, client, active)
+        STATE = _consume(STATE, client, ready)
     except JournalOffsetNotFoundException as exc:
         LOGGER.warning("Webhooks Journal: %s. Changes since then may have aged out, so every "
                        "journal stream is polled from its bookmark again.", exc)
-        _journal_state(STATE, client.portal_id)["backfilled"] = []
+        _unmark_all(STATE)
         STATE = _pin_latest_offset(STATE, client)
-        STATE = _backfill(STATE, client, active)
+        STATE, _ = _backfill(STATE, active)
     return STATE

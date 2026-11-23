@@ -1806,7 +1806,10 @@ def make_journal_stream(stream, ctx, custom_objects, run_schemas):
     stream_id = stream.tap_stream_id
 
     def poll(STATE):
-        return sync_stream(STATE, ctx, stream, custom_objects)
+        try:
+            return run_stream_sync(STATE, ctx, stream, custom_objects)
+        except SourceUnavailableException as ex:
+            raise webhooks_journal.StreamUnavailableException(sanitize_error_message(ex)) from ex
 
     def emit(STATE, changes, ceiling):
         try:
@@ -1860,7 +1863,7 @@ def get_journal_streams(selected_streams, ctx, custom_objects):
     run_schemas = {}
     return [make_journal_stream(stream, ctx, custom_objects, run_schemas) for stream in streams], client
 
-def sync_stream(STATE, ctx, stream, custom_objects):
+def run_stream_sync(STATE, ctx, stream, custom_objects):
     LOGGER.info('Syncing %s', stream.tap_stream_id)
     STATE = singer.set_currently_syncing(STATE, stream.tap_stream_id)
     singer.write_state(STATE)
@@ -1870,13 +1873,18 @@ def sync_stream(STATE, ctx, stream, custom_objects):
             STATE = stream.sync(STATE, ctx, stream.tap_stream_id)
         else:
             STATE = stream.sync(STATE, ctx) # pylint: disable=not-callable
-    except SourceUnavailableException as ex:
-        error_message = str(ex).replace(CONFIG['access_token'] or CONFIG['api_key'], 10 * '*')
-        LOGGER.error(error_message)
     except UriTooLongException as ex:
         LOGGER.fatal(f"For stream - {stream.tap_stream_id}, please select fewer fields. "
                      f"The current selection exceeds Hubspot's maximum character allowance.")
         raise ex
+    return STATE
+
+def sync_stream(STATE, ctx, stream, custom_objects):
+    try:
+        return run_stream_sync(STATE, ctx, stream, custom_objects)
+    except SourceUnavailableException as ex:
+        error_message = str(ex).replace(CONFIG['access_token'] or CONFIG['api_key'], 10 * '*')
+        LOGGER.error(error_message)
     return STATE
 
 def do_sync(STATE, catalog):
