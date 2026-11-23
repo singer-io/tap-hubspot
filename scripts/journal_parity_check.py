@@ -73,8 +73,8 @@ def poll_deals(mdata, wanted, max_pages):
 
 
 def hydrate_deals(mdata, ids):
-    _, v3_fields = tap.get_deals_params(mdata)
-    rows = tap.read_v1_records_by_id("deals_detail", "deal_id", ids)
+    params, v3_fields = tap.get_deals_params(mdata)
+    rows = tap.read_deals_by_id(ids, params)
     if v3_fields and rows:
         tap.merge_responses(rows, tap.process_v3_deals_records(tap.get_v3_deals(v3_fields, rows)))
     return {str(row["dealId"]): row for row in rows}

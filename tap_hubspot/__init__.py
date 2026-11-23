@@ -30,6 +30,9 @@ class InvalidAuthException(Exception):
 class SourceUnavailableException(Exception):
     pass
 
+class BatchReadError(Exception):
+    """A batch read reported an error other than not finding an id."""
+
 class DependencyException(Exception):
     pass
 
@@ -54,6 +57,9 @@ JOURNAL_OBJECT_TYPE_IDS = {"contacts": "0-1", "companies": "0-2", "deals": "0-3"
 # Filled from the schemas response when the custom object streams are set up for a sync.
 CUSTOM_OBJECT_TYPE_IDS = {}
 HYDRATION_BATCH_SIZE = 100
+# The category batch reads give an id they found nothing for: no such record, or
+# no associations of the requested type.
+BATCH_READ_NOT_FOUND = "OBJECT_NOT_FOUND"
 # The list endpoint keys inline associations by the associated type's lowercased
 # plural form, which differs from some of the names the streams request them by.
 ASSOCIATION_RESPONSE_KEYS = {"contact": "contacts", "company": "companies",
@@ -593,8 +599,9 @@ def post_search_endpoint(url, data, params=None, forbidden_as_unavailable=False)
             raise InvalidAuthException(
                 f"HTTP 401 Unauthorized. Verify the configured credentials or OAuth token. {reason}"
             )
-        # Only the discovery probe opts in: do_sync logs SourceUnavailableException
-        # and exits 0, which would hide a forbidden POST during sync.
+        # Only the discovery probe and journal hydration opt in: do_sync logs
+        # SourceUnavailableException and exits 0, which would hide a forbidden POST
+        # during sync.
         if resp.status_code == 403 and forbidden_as_unavailable:
             raise SourceUnavailableException(resp.content)
 
@@ -1649,6 +1656,24 @@ def is_field_emitted(mdata, field_name):
         return True
     return field_mdata.get('selected') is not False and field_mdata.get('inclusion') != 'unsupported'
 
+@backoff.on_exception(backoff.constant,
+                      BatchReadError,
+                      max_tries=5,
+                      jitter=None,
+                      interval=10)
+def post_batch_read(url, body, params=None):
+    """
+    A batch read's response body. A forbidden read raises SourceUnavailableException.
+    Any per-id error other than not found is raised (after retries) rather than
+    read as a missing id, so the change it belongs to isn't skipped.
+    """
+    data = post_search_endpoint(url, body, params=params, forbidden_as_unavailable=True).json()
+    errors = [error for error in data.get('errors') or []
+              if not isinstance(error, dict) or error.get('category') != BATCH_READ_NOT_FOUND]
+    if errors:
+        raise BatchReadError("Batch read {} returned errors: {}".format(url, sanitize_error_message(errors)))
+    return data
+
 def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata):
     """
     Batch read v3 records with the properties and associations of the stream's list
@@ -1660,15 +1685,23 @@ def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata):
     properties = [name for name in params['properties'].split(',') if name]
     for chunk in chunks(object_ids, HYDRATION_BATCH_SIZE):
         body = {'inputs': [{'id': object_id} for object_id in chunk], 'properties': properties}
-        resp = post_search_endpoint(url + '/batch/read', body, params={'archived': archived})
-        by_id = {record['id']: record for record in resp.json().get('results', [])}
+        data = post_batch_read(url + '/batch/read', body, params={'archived': archived})
+        by_id = {record['id']: record for record in data.get('results', [])}
         found_ids = [object_id for object_id in chunk if object_id in by_id]
 
         if found_ids and is_field_emitted(mdata, 'associations'):
             for to_type in params['associations'].split(','):
                 assoc_url = get_url('associations_batch_read', from_type=from_type, to_type=to_type)
                 assoc_body = {'inputs': [{'id': object_id} for object_id in found_ids]}
-                for row in post_search_endpoint(assoc_url, assoc_body).json().get('results', []):
+                try:
+                    assoc_rows = post_batch_read(assoc_url, assoc_body).get('results', [])
+                except SourceUnavailableException as ex:
+                    # A token that can't read a type gets no rows for it, so the type's
+                    # key is left out, as it is for records without associations.
+                    LOGGER.warning("Leaving %s associations out of %s records: %s",
+                                   to_type, from_type, sanitize_error_message(ex))
+                    continue
+                for row in assoc_rows:
                     record = by_id.get(str(row['from']['id']))
                     if record is None:
                         continue
@@ -1684,10 +1717,10 @@ def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata):
         records.extend(by_id[object_id] for object_id in found_ids)
     return records
 
-def read_v1_records_by_id(endpoint, id_key, object_ids):
+def read_v1_records_by_id(endpoint, id_key, object_ids, params=None):
     records = []
     for object_id in object_ids:
-        resp = request(get_url(endpoint, **{id_key: object_id}), missing_ok=True)
+        resp = request(get_url(endpoint, **{id_key: object_id}), dict(params or {}), missing_ok=True)
         if resp is not None:
             records.append(resp.json())
     return records
@@ -1746,14 +1779,30 @@ def emit_journal_companies(STATE, ctx, catalog, mdata, changes, ceiling, run_sch
     return advance_journal_bookmark(STATE, 'companies', bookmark_key, max_modified, ceiling,
                                     older_bookmark_key='hs_lastmodifieddate')
 
+def read_deals_by_id(deal_ids, params):
+    """
+    Read deals by id with the params polling lists them with, trimmed to what that
+    list request returns: the by-id endpoint ignores those params and always
+    returns associations and every property.
+    """
+    detail_params = {key: value for key, value in params.items() if key != 'limit'}
+    records = read_v1_records_by_id('deals_detail', 'deal_id', deal_ids, detail_params)
+    for record in records:
+        if not params['includeAssociations']:
+            record.pop('associations', None)
+        if not params.get('includeAllProperties'):
+            record['properties'] = {name: value for name, value in record.get('properties', {}).items()
+                                    if name in params['properties']}
+    return records
+
 def emit_journal_deals(STATE, catalog, mdata, changes, ceiling, run_schemas):
     bookmark_key = 'property_hs_lastmodifieddate'
     schema = write_journal_schema(run_schemas, 'deals', lambda: load_schema('deals'),
                                   ["dealId"], [bookmark_key], catalog.get('stream_alias'))
-    _, v3_fields = get_deals_params(mdata)
+    params, v3_fields = get_deals_params(mdata)
     records = []
     for chunk in chunks(changes.upserted_ids, HYDRATION_BATCH_SIZE):
-        chunk_records = read_v1_records_by_id('deals_detail', 'deal_id', chunk)
+        chunk_records = read_deals_by_id(chunk, params)
         if v3_fields and chunk_records:
             merge_responses(chunk_records, process_v3_deals_records(get_v3_deals(v3_fields, chunk_records)))
         records.extend(chunk_records)

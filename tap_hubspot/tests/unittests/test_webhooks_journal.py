@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 import singer
+from singer import metadata
 
 import tap_hubspot
 from tap_hubspot import webhooks_journal
@@ -1120,33 +1121,50 @@ class FakeBatchApi:
     """
     Serves the CRM v3 object batch read and the v3 associations batch read for a
     set of records, as the endpoints would: objects without associations, and one
-    row per object that has associations of the requested type (no row otherwise).
+    row per object that has associations of the requested type. An id with
+    nothing to return gets a not-found error in a 207 response.
     """
 
-    def __init__(self, records, associations_by_path_type):
+    def __init__(self, records, associations_by_path_type, forbidden=(), extra_errors=None):
         self.records = {record["id"]: record for record in records}
         self.associations = associations_by_path_type
+        # Paths (the object read, or an association to-type) answered with HTTP 403.
+        self.forbidden = set(forbidden)
+        # {path: [error]} added to every response for that path.
+        self.extra_errors = extra_errors or {}
         self.calls = []
 
-    def __call__(self, url, body, params=None):
+    def __call__(self, url, body, params=None, forbidden_as_unavailable=False):
         self.calls.append((url, body, params))
         ids = [item["id"] for item in body["inputs"]]
-        if url.endswith("/batch/read") and "/crm/v3/associations/" in url:
-            to_type = url.split("/")[-3]
-            rows = []
-            for object_id in ids:
-                to_list = self.associations.get(to_type, {}).get(object_id)
-                if to_list:
-                    rows.append({"from": {"id": object_id}, "to": to_list["results"],
-                                 **({"paging": to_list["paging"]} if "paging" in to_list else {})})
-            return response(207 if len(rows) < len(ids) else 200, {"status": "COMPLETE", "results": rows})
-        results = []
+        is_association = "/crm/v3/associations/" in url
+        path = url.split("/")[-3] if is_association else "objects"
+        if path in self.forbidden:
+            if forbidden_as_unavailable:
+                raise tap_hubspot.SourceUnavailableException(b'{"category": "MISSING_SCOPES"}')
+            raise requests.exceptions.HTTPError("403 Client Error: Forbidden")
+        results, missing = [], []
         for object_id in ids:
-            if object_id in self.records:
+            if is_association:
+                to_list = self.associations.get(path, {}).get(object_id)
+                if to_list:
+                    results.append({"from": {"id": object_id}, "to": to_list["results"],
+                                    **({"paging": to_list["paging"]} if "paging" in to_list else {})})
+                else:
+                    missing.append({"status": "error", "category": "OBJECT_NOT_FOUND",
+                                    "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                                    "context": {"fromObjectId": [object_id]}})
+            elif object_id in self.records:
                 record = copy.deepcopy(self.records[object_id])
                 record.pop("associations", None)
                 results.append(record)
-        return response(200, {"status": "COMPLETE", "results": results})
+            else:
+                missing.append({"status": "error", "category": "OBJECT_NOT_FOUND", "context": {"ids": [object_id]}})
+        errors = missing + self.extra_errors.get(path, [])
+        body = {"status": "COMPLETE", "results": results}
+        if errors:
+            body.update(numErrors=len(errors), errors=errors)
+        return response(207 if errors else 200, body)
 
     def association_calls(self):
         return [url for url, _, _ in self.calls if "/crm/v3/associations/" in url]
@@ -1333,6 +1351,63 @@ class TestHydration(JournalConfigTestCase):
         self.assertEqual((args[0],) + args[2:], ("contacts", ["id"], ["updatedAt"], None))
         load.assert_called_once_with("contacts")
 
+    def journal_emit(self, stream_id, api, ids):
+        journal_stream = tap_hubspot.make_journal_stream(stream(stream_id), self.ctx(v3_catalog(stream_id)), [], {})
+        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+            return journal_stream.emit({}, ObjectChanges(ids, []), utc(2026, 11, 2))
+
+    def test_forbidden_record_batch_read_makes_the_stream_unavailable_without_retrying(
+            self, _load, write_record, _ws, _wst):
+        api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, forbidden={"objects"})
+        with self.assertRaises(webhooks_journal.StreamUnavailableException):
+            self.journal_emit("contacts", api, ["101"])
+        self.assertEqual(len(api.calls), 1)
+        write_record.assert_not_called()
+
+    def test_forbidden_association_type_is_left_out_of_the_records(self, _load, write_record, _ws, _wst):
+        api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, forbidden={"deals"})
+        with self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
+            self.journal_emit("contacts", api, ["101", "102"])
+
+        by_id = {record["id"]: record for _, record in records_written(write_record)}
+        self.assertEqual(set(by_id["101"]["associations"]), {"companies", "tickets"})
+        self.assertNotIn("associations", by_id["102"])
+        self.assertIn("deals", "".join(logs.output))
+        self.assertNotIn("oauth-token", "".join(logs.output))
+
+    @patch("time.sleep")
+    def test_record_batch_read_error_other_than_not_found_is_retried_then_raised(
+            self, _sleep, _load, write_record, _ws, _wst):
+        error = {"status": "error", "category": "INTERNAL_ERROR", "context": {"ids": ["101"]}}
+        api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"objects": [error]})
+        with self.assertRaises(tap_hubspot.BatchReadError):
+            self.journal_emit("contacts", api, ["101", "999"])
+        self.assertEqual(len(api.calls), 5)
+        write_record.assert_not_called()
+
+    @patch("time.sleep")
+    def test_association_batch_read_error_other_than_not_found_is_raised(self, _sleep, _load, write_record, _ws, _wst):
+        error = {"status": "error", "category": "RATE_LIMITS", "context": {"fromObjectId": ["101"]}}
+        api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"companies": [error]})
+        with self.assertRaises(tap_hubspot.BatchReadError):
+            self.journal_emit("contacts", api, ["101"])
+        write_record.assert_not_called()
+
+    @patch("time.sleep")
+    def test_batch_read_error_leaves_the_journal_offset_where_it_was(self, _sleep, _load, _wr, _ws, _wst):
+        error = {"status": "error", "category": "INTERNAL_ERROR"}
+        api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"objects": [error]})
+        client = FakeClient([], pages=[[entry("o1", "u1")]], synced=["0-1"])
+        client.files = {"u1": {"journalEvents": [event("UPDATE", 101)]}}
+        journal_stream = tap_hubspot.make_journal_stream(stream("contacts"), self.ctx(v3_catalog("contacts")), [], {})
+        state = journal_state(backfilled=["contacts"])
+
+        with patch("tap_hubspot.post_search_endpoint", side_effect=api), \
+             self.assertRaises(tap_hubspot.BatchReadError):
+            webhooks_journal.sync(state, client, [journal_stream])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], "o0")
+        self.assertEqual(backfilled(state), ["contacts"])
+
 
 DEALS_SCHEMA = {
     "type": "object",
@@ -1399,6 +1474,53 @@ class TestDealHydration(JournalConfigTestCase):
         self.assertEqual(by_id.call_args.args[0], tap_hubspot.get_url("deals_detail", deal_id="55"))
         self.assertEqual(v3_read.call_args.args[1],
                          {"inputs": [{"id": "55"}], "properties": ["hs_v2_date_entered_closedwon"]})
+
+    def test_deal_read_by_id_uses_the_polling_params_and_returns_only_what_polling_does(
+            self, load, write_record, _ws, _wst):
+        schema = copy.deepcopy(DEALS_SCHEMA)
+        schema["properties"]["associations"] = {"type": ["null", "object"], "properties": {
+            "associatedVids": {"type": ["null", "array"], "items": {"type": ["null", "integer"]}}}}
+        load.side_effect = lambda stream_id: copy.deepcopy(schema)
+        catalog = {"stream": "deals", "tap_stream_id": "deals", "schema": schema, "metadata": [
+            {"breadcrumb": [], "metadata": {"selected": True}},
+            {"breadcrumb": ["properties", "dealId"], "metadata": {"inclusion": "automatic"}},
+            {"breadcrumb": ["properties", "properties"], "metadata": {"inclusion": "available"}},
+            {"breadcrumb": ["properties", "associations"], "metadata": {"inclusion": "available"}}]}
+        ctx = tap_hubspot.Context({"streams": [catalog]})
+        state = {"currently_syncing": "deals"}
+
+        # Without selected properties or associations the list returns neither.
+        listed = {"dealId": 55, "portalId": 123, "isDeleted": False, "properties": {}}
+        with patch("tap_hubspot.request", return_value=response(200, {"deals": [listed], "hasMore": False})) as paged:
+            tap_hubspot.sync_deals(copy.deepcopy(state), ctx)
+        polled = records_written(write_record)
+        polled_params = dict(paged.call_args.args[1])
+        write_record.reset_mock()
+
+        by_id_row = dict(copy.deepcopy(DEAL_ROW), associations={"associatedVids": [1, 2]})
+        with patch("tap_hubspot.request", return_value=response(200, by_id_row)) as by_id:
+            tap_hubspot.hydrate_and_emit(copy.deepcopy(state), ctx, "deals", ObjectChanges(["55"], []),
+                                         utc(2026, 11, 2), {})
+
+        self.assertEqual(records_written(write_record), polled)
+        del polled_params["limit"]
+        self.assertEqual(by_id.call_args.args[1], polled_params)
+        self.assertEqual(polled_params, {"includeAssociations": False, "properties": []})
+
+    def test_deal_read_by_id_keeps_associations_and_properties_when_polling_requests_them(
+            self, _load, write_record, _ws, _wst):
+        catalog = copy.deepcopy(DEALS_CATALOG)
+        catalog["metadata"].append({"breadcrumb": ["properties", "associations"],
+                                    "metadata": {"inclusion": "available", "selected": True}})
+        row = dict(copy.deepcopy(DEAL_ROW), associations={"associatedVids": [1]})
+        with patch("tap_hubspot.request", return_value=response(200, row)) as by_id:
+            records = tap_hubspot.read_deals_by_id(["55"], tap_hubspot.get_deals_params(
+                metadata.to_map(catalog["metadata"]))[0])
+        self.assertEqual(records[0]["associations"], {"associatedVids": [1]})
+        self.assertEqual(set(records[0]["properties"]), {"dealname", "hs_lastmodifieddate"})
+        self.assertEqual(by_id.call_args.args[1],
+                         {"includeAssociations": True, "properties": [], "includeAllProperties": True,
+                          "allPropertiesFetchMode": "latest_version"})
 
 
 @patch("singer.write_state")
