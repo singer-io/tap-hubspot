@@ -238,11 +238,15 @@ class WebhooksJournalClient:
     def upsert_subscription(self, object_type_id):
         """Create or replace this portal's subscription for the object type and return it."""
         # No property filter means UPDATE events fire for a change to any property.
+        # Without the sensitive flag, an update to only sensitive properties
+        # produces no event, while polling still returns the record. Only the
+        # names of those properties are delivered, never their values.
         body = {
             "subscriptionType": SUBSCRIPTION_TYPE,
             "objectTypeId": object_type_id,
             "portalId": self.portal_id,
             "actions": OBJECT_ACTIONS,
+            "includeSensitivePropertiesChanged": True,
         }
         response = self._send("POST", SUBSCRIPTIONS_URL, json=body)
         if response.status_code not in (200, 201):
@@ -385,15 +389,18 @@ def _drifted(subscription, portal_id, object_type_id):
             or subscription.get("objectTypeId") != object_type_id
             or str(subscription.get("portalId")) != str(portal_id)
             or set(subscription.get("actions") or []) != set(OBJECT_ACTIONS)
-            or bool(subscription.get("properties")))
+            or bool(subscription.get("properties"))
+            or bool(subscription.get("objectIds"))
+            or bool(subscription.get("actionOverrides"))
+            or subscription.get("includeSensitivePropertiesChanged") is not True)
 
 
 def _set_up_subscription(STATE, client, object_type_id):
     """
-    Returns (subscription id, status), where a None status means the server
-    didn't say whether a write is in use yet. Writes only when the stored
-    subscription is missing, deleted or not what the tap needs, because every
-    write drops events until the server applies it.
+    Returns (subscription id, status, whether it was written), where a None
+    status means the server didn't say whether a write is in use yet. Writes
+    only when the stored subscription is missing, deleted or not what the tap
+    needs, because every write drops events until the server applies it.
     """
     subscriptions = _subscriptions(STATE, client)
     subscription_id = subscriptions.get(object_type_id)
@@ -401,12 +408,12 @@ def _set_up_subscription(STATE, client, object_type_id):
         current = client.get_subscription(subscription_id)
         if (current is not None and not current.get("deletedAt")
                 and not _drifted(current, client.portal_id, object_type_id)):
-            return subscription_id, _status(current)
+            return subscription_id, _status(current), False
         LOGGER.info("Webhooks Journal: subscription %s for %s is missing or changed; "
                     "writing it again", subscription_id, object_type_id)
     written = client.upsert_subscription(object_type_id)
     subscriptions[object_type_id] = written["id"]
-    return written["id"], written.get("status")
+    return written["id"], written.get("status"), True
 
 
 def _await_active(client, waiting):
@@ -551,19 +558,22 @@ def _set_up_subscriptions(STATE, client, streams):
     stored_ids = dict(_subscriptions(STATE, client))
     for stream in streams:
         try:
-            subscription_id, status = _set_up_subscription(STATE, client, stream.object_type_id)
+            subscription_id, status, written = _set_up_subscription(
+                STATE, client, stream.object_type_id)
         except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
             LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id, exc)
             STATE, _ = _poll(STATE, stream)
             continue
         active.append(stream)
+        if written or status != SUBSCRIPTION_ACTIVE:
+            # Changes that the subscription in use didn't match never reached the
+            # journal, so the stream is polled again once this one is in use. A
+            # write that reads ACTIVE straight away still leaves that gap behind
+            # it. Written now so a failed run can't forget that.
+            _unmark(STATE, stream.tap_stream_id)
+            singer.write_state(STATE)
         if status == SUBSCRIPTION_ACTIVE:
             continue
-        # Changes made before matching uses this subscription never reach the
-        # journal, so the stream is polled again once it does. Written now so a
-        # failed run can't forget that.
-        _unmark(STATE, stream.tap_stream_id)
-        singer.write_state(STATE)
         if status is None:
             unconfirmed_since = time.monotonic()
         else:

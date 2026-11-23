@@ -176,9 +176,16 @@ class TestCollapseEvents(unittest.TestCase):
 PENDING = "SUBSCRIPTION_UPDATE_PENDING"
 
 
-def journal_state(offset="o0", backfilled=(), portal_id=123, **fields):
+# Object types whose subscriptions earlier syncs wrote, stored as "sub-<object type>".
+STEADY_TYPES = ("0-1", "0-3", "0-5")
+STEADY_SUBSCRIPTIONS = {object_type_id: "sub-" + object_type_id for object_type_id in STEADY_TYPES}
+
+
+def journal_state(offset="o0", backfilled=(), portal_id=123, subscriptions=STEADY_SUBSCRIPTIONS, **fields):
     """State after earlier journal syncs: each backfilled stream is marked in its bookmarks."""
     state = {webhooks_journal.STATE_KEY: dict({"portal_id": portal_id, "offset": offset}, **fields)}
+    if subscriptions is not None:
+        state[webhooks_journal.STATE_KEY]["subscriptions"] = dict(subscriptions)
     for stream_id in backfilled:
         state.setdefault("bookmarks", {})[stream_id] = {webhooks_journal.BACKFILLED_KEY: True}
     return state
@@ -196,7 +203,7 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
     pending `reads_until_active[id]` more times (default 0), then as ACTIVE.
     """
 
-    def __init__(self, log, pages=None, latest="offset-latest", portal_id=123):
+    def __init__(self, log, pages=None, latest="offset-latest", portal_id=123, synced=()):
         self.log = log
         self.pages = list(pages or [])
         self.latest = latest
@@ -206,6 +213,8 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
         self.subscriptions = {}
         self.write_status = "ACTIVE"
         self.reads_until_active = {}
+        for object_type_id in synced:
+            self.subscription(object_type_id)
 
     def subscription(self, object_type_id, subscription_id=None, **fields):
         """Put a subscription on the fake server, as the tap would have written it."""
@@ -213,7 +222,8 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
         self.subscriptions[subscription_id] = dict({
             "id": subscription_id, "subscriptionType": "OBJECT", "objectTypeId": object_type_id,
             "portalId": self.portal_id, "actions": list(webhooks_journal.OBJECT_ACTIONS),
-            "properties": [], "status": "ACTIVE", "deletedAt": None}, **fields)
+            "properties": [], "objectIds": [], "includeSensitivePropertiesChanged": True,
+            "status": "ACTIVE", "deletedAt": None}, **fields)
         return subscription_id
 
     def upsert_subscription(self, object_type_id):
@@ -258,6 +268,11 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
 
     def download_entry(self, url):
         return self.files[url]
+
+
+def steady_client(log, **kwargs):
+    """A client whose server has the subscriptions that journal_state() stores."""
+    return FakeClient(log, synced=STEADY_TYPES, **kwargs)
 
 
 def fake_stream(log, stream_id, object_type_id, emit=None, poll_error=None):
@@ -330,7 +345,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_offset_is_written_only_after_the_chunk_is_emitted(self, write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1"), entry("o2", "u2")]])
+        client = steady_client(log, pages=[[entry("o1", "u1"), entry("o2", "u2")]])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1, occurred_at="2026-11-01T10:00:00Z")]},
                         "u2": {"journalEvents": [event("UPDATE", 2, occurred_at="2026-11-01T10:05:00Z"),
                                                  event("DELETE", 3)]}}
@@ -348,7 +363,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_offset_does_not_move_when_emitting_fails(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1")]])
+        client = steady_client(log, pages=[[entry("o1", "u1")]])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1)]}}
         state = journal_state(backfilled=["contacts"])
 
@@ -362,7 +377,7 @@ class TestJournalSync(JournalSyncTestCase):
     def test_full_pages_keep_reading_from_the_newest_offset(self, _write_state):
         log = []
         full_page = [entry("o{}".format(i), "u") for i in range(webhooks_journal.ENTRIES_PER_CHUNK)]
-        client = FakeClient(log, pages=[full_page, [entry("last", "u")]])
+        client = steady_client(log, pages=[full_page, [entry("last", "u")]])
         client.files = {"u": {"journalEvents": []}}
         state = journal_state("o-start", ["contacts"])
 
@@ -374,7 +389,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_aged_out_offset_repins_latest_and_polls_every_journal_stream_again(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[webhooks_journal.JournalOffsetNotFoundException("gone")],
+        client = steady_client(log, pages=[webhooks_journal.JournalOffsetNotFoundException("gone")],
                             latest="offset-new")
         state = journal_state("o-old", ["contacts", "deals"])
         streams = [fake_stream(log, "contacts", "0-1"), fake_stream(log, "deals", "0-3")]
@@ -389,7 +404,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_empty_journal_when_pinned_reads_from_earliest(self, _write_state):
         log = []
-        client = FakeClient(log, latest=None)
+        client = steady_client(log, latest=None)
         state = webhooks_journal.sync({}, client, [fake_stream(log, "contacts", "0-1")])
 
         self.assertEqual(log[-1], ("entries_after", None))
@@ -397,7 +412,8 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_failed_subscription_polls_the_stream_and_forgets_its_backfill(self, _write_state):
         log = []
-        client = FakeClient(log)
+        # The deals subscription is gone from the server and can't be written again.
+        client = FakeClient(log, synced=["0-1"])
         client.failing_subscriptions = {"0-3"}
         state = journal_state(backfilled=["contacts", "deals"])
 
@@ -412,12 +428,12 @@ class TestJournalSync(JournalSyncTestCase):
     def test_stream_not_opted_in_any_more_must_be_polled_again_before_rejoining(self, _write_state):
         log = []
         state = journal_state(backfilled=["contacts", "tickets"])
-        state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1")])
+        state = webhooks_journal.sync(state, steady_client(log), [fake_stream(log, "contacts", "0-1")])
         self.assertEqual(backfilled(state), ["contacts"])
 
     def test_unreadable_stream_is_skipped_and_polled_from_its_bookmark_next_run(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1")]])
+        client = steady_client(log, pages=[[entry("o1", "u1")]])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1), event("UPDATE", 2, "0-3")]}}
         state = journal_state(backfilled=["contacts", "deals"])
 
@@ -447,8 +463,8 @@ class TestJournalSync(JournalSyncTestCase):
         # Resetting a table removes the stream's bookmarks and nothing else.
         del state["bookmarks"]["contacts"]
 
-        state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1"),
-                                                               fake_stream(log, "deals", "0-3")])
+        state = webhooks_journal.sync(state, steady_client(log), [fake_stream(log, "contacts", "0-1"),
+                                                                  fake_stream(log, "deals", "0-3")])
 
         self.assertEqual([item for item in log if item[0] == "poll"], [("poll", "contacts")])
         self.assertNotIn(("latest",), log)
@@ -456,7 +472,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_stream_unreadable_while_backfilling_is_not_marked_or_read_from_the_journal(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1")]])
+        client = steady_client(log, pages=[[entry("o1", "u1")]])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1), event("UPDATE", 2, "0-3")]}}
         forbidden = webhooks_journal.StreamUnavailableException("HTTP 403")
 
@@ -471,7 +487,7 @@ class TestJournalSync(JournalSyncTestCase):
 
     def test_ceiling_is_the_newest_event_of_each_streams_own_object_type(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1")]])
+        client = steady_client(log, pages=[[entry("o1", "u1")]])
         client.files = {"u1": {"journalEvents": [
             event("UPDATE", 1, "0-1", occurred_at="2026-11-01T10:00:00Z"),
             event("UPDATE", 2, "0-3", occurred_at="2026-11-01T12:00:00Z")]}}
@@ -502,7 +518,7 @@ class TestEmptyJournal(JournalSyncTestCase):
         seen = singer.utils.now() - datetime.timedelta(days=1)
         state = journal_state(None, ["contacts"], confirmed_empty_at=iso(seen))
 
-        state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1")])
+        state = webhooks_journal.sync(state, steady_client(log), [fake_stream(log, "contacts", "0-1")])
 
         self.assertEqual(log[-1], ("entries_after", None))
         self.assertNotIn(("poll", "contacts"), log)
@@ -513,7 +529,7 @@ class TestEmptyJournal(JournalSyncTestCase):
         log = []
         seen = (singer.utils.now() - webhooks_journal.JOURNAL_RETENTION
                 + webhooks_journal.EMPTY_JOURNAL_SAFETY_MARGIN - datetime.timedelta(minutes=1))
-        client = FakeClient(log, pages=[[entry("o1", "u1")]], latest="offset-new")
+        client = steady_client(log, pages=[[entry("o1", "u1")]], latest="offset-new")
         state = journal_state(None, ["contacts"], confirmed_empty_at=iso(seen))
 
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
@@ -527,14 +543,14 @@ class TestEmptyJournal(JournalSyncTestCase):
     def test_no_offset_without_a_time_seen_empty_counts_as_aged_out(self, _write_state):
         log = []
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
-            webhooks_journal.sync(journal_state(None, ["contacts"]), FakeClient(log),
+            webhooks_journal.sync(journal_state(None, ["contacts"]), steady_client(log),
                                   [fake_stream(log, "contacts", "0-1")])
         self.assertNotIn(("entries_after", None), log)
         self.assertIn(("poll", "contacts"), log)
 
     def test_first_entries_read_from_earliest_replace_the_time_seen_empty(self, _write_state):
         log = []
-        client = FakeClient(log, pages=[[entry("o1", "u1")]])
+        client = steady_client(log, pages=[[entry("o1", "u1")]])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1)]}}
         state = journal_state(None, ["contacts"], confirmed_empty_at=iso(singer.utils.now()))
 
@@ -558,7 +574,21 @@ class TestSubscriptionSetUp(JournalSyncTestCase):
                                ("poll", "contacts"), ("entries_after", "o0")])
         self.assertEqual(client.subscriptions["sub-0-1"]["actions"], webhooks_journal.OBJECT_ACTIONS)
         self.assertEqual(client.subscriptions["sub-0-1"]["properties"], [])
+        self.assertEqual(client.subscriptions["sub-0-1"]["objectIds"], [])
+        self.assertNotIn("actionOverrides", client.subscriptions["sub-0-1"])
+        self.assertTrue(client.subscriptions["sub-0-1"]["includeSensitivePropertiesChanged"])
         self.assertEqual(backfilled(state), ["contacts"])
+
+    def assert_drift_rewrites(self, **fields):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", **fields)
+        client.write_status = PENDING
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assert_rewritten_and_polled_again(log, client, state)
 
     def test_first_run_waits_for_the_new_subscription_before_pinning_and_polling(self, write_state):
         log = []
@@ -611,6 +641,53 @@ class TestSubscriptionSetUp(JournalSyncTestCase):
                                       [fake_stream(log, "contacts", "0-1")])
 
         self.assert_rewritten_and_polled_again(log, client, state)
+
+    def test_sensitive_property_changes_turned_off_or_missing_rewrite_the_subscription(self, _write_state):
+        for value in (False, None):
+            with self.subTest(includeSensitivePropertiesChanged=value):
+                self.assert_drift_rewrites(includeSensitivePropertiesChanged=value)
+
+    def test_object_id_filter_rewrites_the_subscription_and_polls_the_stream_again(self, _write_state):
+        self.assert_drift_rewrites(objectIds=[1001])
+
+    def test_action_overrides_rewrite_the_subscription_and_poll_the_stream_again(self, _write_state):
+        self.assert_drift_rewrites(actionOverrides={"UPDATE": {"properties": ["email"]}})
+
+    def test_empty_object_ids_and_action_overrides_are_not_drift(self, _write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", objectIds=[], actionOverrides={})
+
+        webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                              [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("entries_after", "o0")])
+
+    def test_rewrite_that_reads_active_straight_away_still_polls_the_stream_again(self, write_state):
+        log = []
+        client = self.recording(log)
+        client.subscription("0-1", actions=["CREATE"])
+        written = []
+        write_state.side_effect = lambda state: written.append(backfilled(state))
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-0-1"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-0-1"), ("subscribe", "0-1"),
+                               ("poll", "contacts"), ("entries_after", "o0")])
+        self.assertEqual(written[0], [])
+        self.assertEqual(backfilled(state), ["contacts"])
+
+    def test_subscription_recreated_under_a_new_id_reading_active_polls_the_stream_again(self, _write_state):
+        log = []
+        client = self.recording(log)
+
+        state = webhooks_journal.sync(synced_state({"0-1": "sub-gone"}, ["contacts"]), client,
+                                      [fake_stream(log, "contacts", "0-1")])
+
+        self.assertEqual(log, [("read_subscription", "sub-gone"), ("subscribe", "0-1"),
+                               ("poll", "contacts"), ("entries_after", "o0")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1-0"})
 
     def test_missing_subscription_is_created_again_and_its_id_stored(self, _write_state):
         log = []
@@ -751,16 +828,16 @@ class TestSubscriptionSetUp(JournalSyncTestCase):
         self.assertEqual(log, [("read_subscription", "sub-0-1"), ("entries_after", "o0")])
         self.assertEqual(backfilled(state), ["contacts"])
 
-    def test_state_without_stored_subscriptions_writes_each_once_then_only_reads(self, write_state):
+    def test_state_without_stored_subscriptions_writes_and_polls_each_once_then_only_reads(self, write_state):
         log = []
         client = self.recording(log)
         client.subscription("0-1")
-        state = journal_state(backfilled=["contacts"])
+        state = journal_state(backfilled=["contacts"], subscriptions=None)
         streams = [fake_stream(log, "contacts", "0-1")]
 
         state = webhooks_journal.sync(state, client, streams)
 
-        self.assertEqual(log, [("subscribe", "0-1"), ("entries_after", "o0")])
+        self.assertEqual(log, [("subscribe", "0-1"), ("poll", "contacts"), ("entries_after", "o0")])
         self.assertEqual(state[webhooks_journal.STATE_KEY]["subscriptions"], {"0-1": "sub-0-1"})
         self.assertEqual(backfilled(state), ["contacts"])
         self.assertEqual(write_state.call_args.args[0][webhooks_journal.STATE_KEY]["subscriptions"],
@@ -832,7 +909,8 @@ class TestWebhooksJournalClient(unittest.TestCase):
         args, kwargs = client.session.request.call_args
         self.assertEqual(args, ("POST", webhooks_journal.SUBSCRIPTIONS_URL))
         self.assertEqual(kwargs["json"], {"subscriptionType": "OBJECT", "objectTypeId": "2-999",
-                                          "portalId": 123, "actions": webhooks_journal.OBJECT_ACTIONS})
+                                          "portalId": 123, "actions": webhooks_journal.OBJECT_ACTIONS,
+                                          "includeSensitivePropertiesChanged": True})
 
     def test_upserted_subscription_without_an_id_is_an_error(self, _sleep):
         client = self.client()
