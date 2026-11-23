@@ -2286,10 +2286,144 @@ class TestJournalClientPaths(unittest.TestCase):
         client.session.request.return_value = response(404)
         client.get_subscription("7?x=1")
         self.assertEqual(client.session.request.call_args.args[1], webhooks_journal.SUBSCRIPTIONS_URL + "/7%3Fx%3D1")
-        client.session.request.return_value = response(200, {"results": []})
+        client.session.request.side_effect = [response(200, {"results": []}), response(204)]
         client.entries_after("a/b#c")
-        self.assertEqual(client.session.request.call_args.args[1],
-                         webhooks_journal.JOURNAL_URL + "/batch/a%2Fb%23c/next/100")
+        self.assertEqual([call.args[1] for call in client.session.request.call_args_list[-2:]],
+                         [webhooks_journal.JOURNAL_URL + "/batch/a%2Fb%23c/next/100",
+                          webhooks_journal.JOURNAL_URL + "/offset/a%2Fb%23c/next"])
+
+
+@patch("singer.write_state")
+@patch("time.sleep")
+class TestEmptyBatchAfterAnOffset(unittest.TestCase):
+    """On the GA version, batch next answers an aged-out offset with an empty page."""
+
+    BATCH_URL = webhooks_journal.JOURNAL_URL + "/batch/{}/next/100".format(off("o0"))
+    NEXT_URL = webhooks_journal.JOURNAL_URL + "/offset/{}/next".format(off("o0"))
+
+    def client(self, batch, next_entry):
+        client = webhooks_journal.WebhooksJournalClient("client-id", "secret", "123", 30)
+        client.session = MagicMock()
+        client.session.post.return_value = response(200, {"access_token": "cc-token", "expires_in": 1800})
+        subscription = FakeClient([], synced=["0-1"]).get_subscription(101)
+        routes = {
+            ("GET", webhooks_journal.SUBSCRIPTIONS_URL + "/101"): lambda: response(200, subscription),
+            ("GET", self.BATCH_URL): batch,
+            ("GET", self.NEXT_URL): next_entry,
+            ("GET", webhooks_journal.JOURNAL_URL + "/latest"):
+                lambda: response(200, {"currentOffset": off("latest")}),
+        }
+        client.session.request.side_effect = lambda method, url, **kwargs: routes[(method, url)]()
+        return client
+
+    def requested(self, client):
+        return [call.args[1] for call in client.session.request.call_args_list]
+
+    def sync(self, client, log):
+        state = journal_state(backfilled=["contacts"], subscriptions={"0-1": 101})
+        return webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1")])
+
+    def test_offset_the_single_next_endpoint_cannot_find_is_treated_as_aged_out(self, _sleep, _write_state):
+        log = []
+        client = self.client(lambda: response(200, {"results": []}),
+                             lambda: response(404, {"category": "OBJECT_NOT_FOUND"}))
+
+        state = self.sync(client, log)
+
+        self.assertEqual(log, [("poll", "contacts")])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(self.requested(client)[1:], [self.BATCH_URL, self.NEXT_URL,
+                                                      webhooks_journal.JOURNAL_URL + "/latest"])
+
+    def test_nothing_after_the_offset_keeps_it_without_polling(self, _sleep, _write_state):
+        log = []
+        client = self.client(lambda: response(200, {"results": []}), lambda: response(204))
+
+        state = self.sync(client, log)
+
+        self.assertEqual(log, [])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
+        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(self.requested(client)[1:], [self.BATCH_URL, self.NEXT_URL])
+
+    def test_entry_after_an_empty_page_retries_the_read_instead_of_trusting_it(self, _sleep, _write_state):
+        pages = [response(200, {"results": []}), response(200, {"results": [entry(off("o1"), "u1")]})]
+        client = self.client(lambda: pages.pop(0),
+                             lambda: response(200, entry(off("o1"), "u1")))
+
+        self.assertEqual(client.entries_after(off("o0")), [entry(off("o1"), "u1")])
+        self.assertEqual(self.requested(client), [self.BATCH_URL, self.NEXT_URL, self.BATCH_URL])
+
+    def test_entry_after_an_empty_page_every_time_fails_the_read(self, _sleep, _write_state):
+        client = self.client(lambda: response(200, {"results": []}),
+                             lambda: response(200, entry(off("o1"), "u1")))
+
+        with self.assertRaises(webhooks_journal.RetryableJournalError):
+            client.entries_after(off("o0"))
+        self.assertEqual(self.requested(client), [self.BATCH_URL, self.NEXT_URL] * 5)
+
+    def test_unexpected_single_next_response_is_an_error_not_an_aged_out_offset(self, _sleep, _write_state):
+        client = self.client(lambda: response(200, {"results": []}),
+                             lambda: response(403, text="MISSING_SCOPES"))
+
+        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+            client.entries_after(off("o0"))
+        self.assertNotIsInstance(raised.exception, webhooks_journal.JournalOffsetNotFoundException)
+        self.assertIn("HTTP 403", str(raised.exception))
+
+    def test_page_with_entries_makes_no_single_next_request(self, _sleep, _write_state):
+        client = self.client(lambda: response(200, {"results": [entry(off("o1"), "u1")]}),
+                             lambda: response(204))
+
+        self.assertEqual(client.entries_after(off("o0")), [entry(off("o1"), "u1")])
+        self.assertEqual(self.requested(client), [self.BATCH_URL])
+
+    def test_empty_read_from_the_earliest_entry_makes_no_single_next_request(self, _sleep, _write_state):
+        client = self.client(lambda: response(200, {"results": []}), lambda: response(204))
+        client.session.request.side_effect = None
+        client.session.request.return_value = response(200, {"results": []})
+
+        self.assertEqual(client.entries_after(None), [])
+        self.assertEqual(self.requested(client), [webhooks_journal.JOURNAL_URL + "/batch/earliest/100"])
+
+
+@patch("time.sleep")
+class TestApiVersions(unittest.TestCase):
+
+    def client(self):
+        client = webhooks_journal.WebhooksJournalClient("client-id", "secret", "123", 30)
+        client.session = MagicMock()
+        client.session.post.return_value = response(200, {"access_token": "cc-token", "expires_in": 1800})
+        return client
+
+    def test_journal_reads_use_the_ga_version(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(200, {"currentOffset": off("o1")})
+        client.latest_offset()
+        client.session.request.return_value = response(200, {"results": []})
+        client.entries_after(None)
+        client.session.request.side_effect = [response(200, {"results": []}), response(204)]
+        client.entries_after(off("o0"))
+        self.assertEqual([call.args for call in client.session.request.call_args_list], [
+            ("GET", "https://api.hubapi.com/webhooks-journal/journal/2026-09/latest"),
+            ("GET", "https://api.hubapi.com/webhooks-journal/journal/2026-09/batch/earliest/100"),
+            ("GET", "https://api.hubapi.com/webhooks-journal/journal/2026-09/batch/{}/next/100".format(off("o0"))),
+            ("GET", "https://api.hubapi.com/webhooks-journal/journal/2026-09/offset/{}/next".format(off("o0"))),
+        ])
+
+    def test_subscription_calls_use_the_beta_version(self, _sleep):
+        client = self.client()
+        client.session.request.return_value = response(200, {"id": 7, "status": "ACTIVE"})
+        client.upsert_subscription("0-1")
+        client.get_subscription(7)
+        client.session.request.return_value = response(204)
+        client.delete_subscription(7)
+        self.assertEqual([call.args for call in client.session.request.call_args_list], [
+            ("POST", "https://api.hubapi.com/webhooks-journal/subscriptions/2027-03-beta"),
+            ("GET", "https://api.hubapi.com/webhooks-journal/subscriptions/2027-03-beta/7"),
+            ("DELETE", "https://api.hubapi.com/webhooks-journal/subscriptions/2027-03-beta/7"),
+        ])
 
 
 class TestRecordIdsInUrlPaths(unittest.TestCase):

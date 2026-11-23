@@ -25,12 +25,12 @@ from singer import utils
 LOGGER = singer.get_logger()
 
 BASE_URL = "https://api.hubapi.com"
-# 2027-03-beta is the first version that answers an aged-out offset with a 404
-# JOURNAL_NOT_FOUND. Earlier versions return an empty page instead, which looks
-# the same as being caught up and would silently skip changes.
-API_VERSION = "2027-03-beta"
-JOURNAL_URL = "{}/webhooks-journal/journal/{}".format(BASE_URL, API_VERSION)
-SUBSCRIPTIONS_URL = "{}/webhooks-journal/subscriptions/{}".format(BASE_URL, API_VERSION)
+JOURNAL_API_VERSION = "2026-09"
+# Only the beta reports a subscription's status and accepts the sensitive
+# property opt-in. A failing subscription call only makes that stream poll.
+SUBSCRIPTIONS_API_VERSION = "2027-03-beta"
+JOURNAL_URL = "{}/webhooks-journal/journal/{}".format(BASE_URL, JOURNAL_API_VERSION)
+SUBSCRIPTIONS_URL = "{}/webhooks-journal/subscriptions/{}".format(BASE_URL, SUBSCRIPTIONS_API_VERSION)
 TOKEN_URL = BASE_URL + "/oauth/2026-03/token"
 SCOPES = ("developer.webhooks_journal.read developer.webhooks_journal.subscriptions.read "
           "developer.webhooks_journal.subscriptions.write")
@@ -428,7 +428,26 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
                 for entry in entries):
             raise WebhooksJournalError("{} returned entries without a url and currentOffset".format(
                 description))
+        if not entries and offset is not None:
+            self._check_nothing_after(offset)
         return entries
+
+    def _check_nothing_after(self, offset):
+        """
+        Batch next answers an aged-out offset with the same empty page as being
+        caught up, so ask the single next endpoint, which tells them apart.
+        """
+        description = "Reading the journal entry after the stored offset"
+        url = "{}/offset/{}/next".format(JOURNAL_URL, _path_segment(offset))
+        response = self._send("GET", url, params={"installPortalId": self.portal_id})
+        if response.status_code == 404:
+            raise JournalOffsetNotFoundException(self.redact(
+                "Journal offset {} is no longer in the journal".format(offset)))
+        if response.status_code == 200:
+            raise RetryableJournalError(
+                "The journal returned no entries after the stored offset, but has one")
+        if response.status_code != 204:
+            raise self._error(description, response)
 
     @_retry
     def download_entry(self, url):
