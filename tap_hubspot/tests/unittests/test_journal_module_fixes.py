@@ -81,7 +81,7 @@ class TestDeletingOnlyThisTapsSubscriptions(unittest.TestCase):
 
         def failing_read(subscription_id):
             log.append(("read_subscription", subscription_id))
-            raise webhooks_journal.WebhooksJournalError("HTTP 500")
+            raise webhooks_journal.WebhooksJournalException("HTTP 500")
 
         client.get_subscription = failing_read
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
@@ -207,7 +207,7 @@ class TestEventFieldTypes(unittest.TestCase):
         depth = 200000
         client.session.get.return_value = file_response(
             b'{"journalEvents": ' + b"[" * depth + b"]" * depth + b"}")
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertIn("not a JSON object", str(raised.exception))
 
@@ -223,7 +223,7 @@ class TestJournalProgress(JournalSyncTestCase):
         client.files = {"u": {"journalEvents": [event("UPDATE", 1)]}}
         state = journal_state(backfilled=["contacts"])
         log = client.log
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1")])
         return state, raised.exception
 
@@ -299,12 +299,12 @@ class TestRedirects(unittest.TestCase):
         client.session.request.return_value = response(301, text="cc-token")
         for call in (lambda: client.get_subscription(7), lambda: client.delete_subscription(7),
                      client.latest_offset, lambda: client.entries_after(off("o1")),
-                     lambda: client.upsert({"objectTypeId": "0-1"}, "Writing")):
+                     lambda: client.write_subscription({"objectTypeId": "0-1"}, "Writing")):
             with self.subTest(call=call):
                 client.session.request.reset_mock()
-                with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+                with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
                     call()
-                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalError)
+                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalException)
                 self.assertIn("redirected (HTTP 301)", str(raised.exception))
                 self.assertEqual(client.session.request.call_count, 1)
                 self.assertFalse(client.session.request.call_args.kwargs["allow_redirects"])
@@ -380,7 +380,7 @@ class TestSubscriptionKinds(unittest.TestCase):
         client.session.request.side_effect = requests.exceptions.ConnectionError("down")
         for kind in webhooks_journal.SUBSCRIPTION_KINDS:
             with self.subTest(kind=kind.label):
-                with self.assertRaises(webhooks_journal.RetryableJournalError):
+                with self.assertRaises(webhooks_journal.RetryableJournalException):
                     kind.write(client, self.stream(("0-1",)))
 
 

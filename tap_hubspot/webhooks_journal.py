@@ -39,7 +39,7 @@ SCOPES = " ".join(["developer.webhooks_journal.read",
 
 ENTRIES_PER_CHUNK = 100
 OBJECT_ACTIONS = ["CREATE", "UPDATE", "DELETE", "MERGE", "RESTORE"]
-HYDRATE_ACTIONS = frozenset(OBJECT_ACTIONS) - {"DELETE"}
+CHANGED_ACTIONS = frozenset(OBJECT_ACTIONS) - {"DELETE"}
 ASSOCIATION_ACTIONS = ["ASSOCIATION_ADDED", "ASSOCIATION_REMOVED"]
 
 STATE_KEY = "webhooks_journal"
@@ -88,15 +88,15 @@ OBJECT_TYPE_ID_PATTERN = re.compile(r"[0-9]+-[0-9]+")
 REDACTED = "**********"
 
 
-class WebhooksJournalError(Exception):
+class WebhooksJournalException(Exception):
     pass
 
 
-class JournalUnavailableException(WebhooksJournalError):
+class JournalUnavailableException(WebhooksJournalException):
     """The client credentials token could not be obtained, so the journal can't be used this run."""
 
 
-class JournalOffsetNotFoundException(WebhooksJournalError):
+class JournalOffsetNotFoundException(WebhooksJournalException):
     """The stored offset has aged out of the journal."""
 
 
@@ -104,11 +104,11 @@ class StreamUnavailableException(Exception):
     """A stream's records could not be read (for example HTTP 403) while emitting changes."""
 
 
-class RetryableJournalError(WebhooksJournalError):
+class RetryableJournalException(WebhooksJournalException):
     pass
 
 
-class MissingScopeError(WebhooksJournalError):
+class MissingScopeException(WebhooksJournalException):
     """The app may not subscribe to an object type it can't read on the portal."""
 
 
@@ -181,7 +181,8 @@ def _is_journal_file_url(url):
 
 @attr.s
 class ObjectChanges:
-    upserted_ids = attr.ib(default=attr.Factory(list))
+    # Records to read again: created, updated, restored, merged into, or with changed associations.
+    changed_ids = attr.ib(default=attr.Factory(list))
     deleted_ids = attr.ib(default=attr.Factory(list))
     # {id: when its last change occurred, or None when that is unknown}
     occurred_at = attr.ib(default=attr.Factory(dict), cmp=False, repr=False)
@@ -226,7 +227,7 @@ def _emits_association(associated_object_type_ids, object_type_id, to_object_typ
 
 
 def _new_counts():
-    return {"hydrate": 0, "delete": 0, "association": 0, "other_object_type": 0, "other_portal": 0,
+    return {"changed": 0, "deleted": 0, "association": 0, "other_object_type": 0, "other_portal": 0,
             "unrecognized": 0}
 
 
@@ -257,7 +258,7 @@ def _compact_events(events, object_type_ids, portal_id, associated_object_type_i
         if action in ASSOCIATION_ACTIONS:
             counts["association"] += 1
         else:
-            counts["hydrate" if action in HYDRATE_ACTIONS else "delete"] += 1
+            counts["changed" if action in CHANGED_ACTIONS else "deleted"] += 1
         compacted.append((parse_occurred_at(event.get("occurredAt")), action, object_type_id, object_id))
     return compacted
 
@@ -297,7 +298,7 @@ def _collapse(compacted):
         if action == "DELETE":
             object_changes.deleted_ids.append(object_id)
         else:
-            object_changes.upserted_ids.append(object_id)
+            object_changes.changed_ids.append(object_id)
         object_changes.occurred_at[object_id] = occurred_at
     return changes, latest
 
@@ -318,7 +319,7 @@ def collapse_events(events, object_type_ids, portal_id, associated_object_type_i
 
 
 _retry = backoff.on_exception(backoff.constant,
-                              (requests.exceptions.RequestException, RetryableJournalError),
+                              (requests.exceptions.RequestException, RetryableJournalException),
                               max_tries=5,
                               jitter=None,
                               interval=10)
@@ -360,28 +361,28 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             return send(*args, **kwargs)
         except requests.exceptions.RequestException as exc:
             # requests puts the URL in its messages, which for journal files is presigned.
-            error = RetryableJournalError(self.redact("{} failed: {}".format(description, exc)))
+            error = RetryableJournalException(self.redact("{} failed: {}".format(description, exc)))
         raise error
 
     def _raise_for_redirect(self, response, description):
         # Redirects are never followed: one could send the token or the download elsewhere.
         if 300 <= response.status_code < 400:
-            raise WebhooksJournalError(self.redact("{} was redirected (HTTP {})".format(
+            raise WebhooksJournalException(self.redact("{} was redirected (HTTP {})".format(
                 description, response.status_code)))
 
     def _raise_for_retryable(self, response, description):
         if response.status_code == 429 or response.status_code >= 500:
-            raise RetryableJournalError(self.redact("{} returned HTTP {}".format(
+            raise RetryableJournalException(self.redact("{} returned HTTP {}".format(
                 description, response.status_code)))
 
     def _error(self, description, response):
-        return WebhooksJournalError(self.redact("{} failed: HTTP {} {}".format(
+        return WebhooksJournalException(self.redact("{} failed: HTTP {} {}".format(
             description, response.status_code, response.text)))
 
     def _body(self, response, description):
         body = _json_body(response)
         if not isinstance(body, dict):
-            raise WebhooksJournalError(self.redact("{} returned a body that is not a JSON object".format(
+            raise WebhooksJournalException(self.redact("{} returned a body that is not a JSON object".format(
                 description)))
         return body
 
@@ -404,7 +405,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         response = None
         try:
             response = self._request_token()
-        except RetryableJournalError as exc:
+        except RetryableJournalException as exc:
             failure = str(exc)
         if failure is None and response.status_code != 200:
             failure = "HTTP {} {}".format(response.status_code, response.text)
@@ -440,16 +441,16 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         return "{}/{}".format(SUBSCRIPTIONS_URL, _path_segment(subscription_id))
 
     @_retry
-    def upsert(self, body, description):
+    def write_subscription(self, body, description):
         """Create or replace the subscription the body describes and return it as written."""
         response = self._send("POST", SUBSCRIPTIONS_URL, json=body)
         if response.status_code == 400 and _is_missing_scope(response):
-            raise MissingScopeError(self.redact("{} failed: HTTP 400 {}".format(description, response.text)))
+            raise MissingScopeException(self.redact("{} failed: HTTP 400 {}".format(description, response.text)))
         if response.status_code not in (200, 201):
             raise self._error(description, response)
         subscription = self._body(response, description)
         if not is_digits(subscription.get("id")):
-            raise WebhooksJournalError(self.redact("{} returned no usable id: {}".format(
+            raise WebhooksJournalException(self.redact("{} returned no usable id: {}".format(
                 description, response.text)))
         return subscription
 
@@ -483,7 +484,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             raise self._error(description, response)
         body = self._body(response, description)
         if "currentOffset" not in body:
-            raise WebhooksJournalError("{} returned no currentOffset".format(description))
+            raise WebhooksJournalException("{} returned no currentOffset".format(description))
         return body["currentOffset"]
 
     @_retry
@@ -504,13 +505,13 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         body = self._body(response, description)
         # A failed entry can't be skipped without losing its events, so retry the page.
         if body.get("errors"):
-            raise RetryableJournalError(self.redact(
+            raise RetryableJournalException(self.redact(
                 "{} returned errors: {}".format(description, body["errors"])))
         entries = body.get("results", [])
         if not isinstance(entries, list) or not all(
                 isinstance(entry, dict) and "url" in entry and "currentOffset" in entry
                 for entry in entries):
-            raise WebhooksJournalError("{} returned entries without a url and currentOffset".format(
+            raise WebhooksJournalException("{} returned entries without a url and currentOffset".format(
                 description))
         if not entries and offset is not None:
             self._check_nothing_after(offset)
@@ -528,7 +529,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             raise JournalOffsetNotFoundException(self.redact(
                 "Journal offset {} is no longer in the journal".format(offset)))
         if response.status_code == 200:
-            raise RetryableJournalError(
+            raise RetryableJournalException(
                 "The journal returned no entries after the stored offset, but has one")
         if response.status_code != 204:
             raise self._error(description, response)
@@ -538,7 +539,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         """The journal file at a presigned URL, fetched without the app's token."""
         description = "Journal file download from {}".format(url)
         if not _is_journal_file_url(url):
-            raise WebhooksJournalError(self.redact(
+            raise WebhooksJournalException(self.redact(
                 "{} refused: not an https URL on the journal file host".format(description)))
         response = self._call(description, self.session.get, url, timeout=self.timeout,
                               allow_redirects=False, stream=True)
@@ -552,9 +553,9 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         self._raise_for_retryable(response, description)
         # The body of a failed download can echo the signature, so it is left out.
         if response.status_code != 200:
-            raise WebhooksJournalError(self.redact("{} failed: HTTP {}".format(
+            raise WebhooksJournalException(self.redact("{} failed: HTTP {}".format(
                 description, response.status_code)))
-        too_large = WebhooksJournalError(self.redact("{} is larger than {} bytes".format(
+        too_large = WebhooksJournalException(self.redact("{} is larger than {} bytes".format(
             description, MAX_JOURNAL_FILE_BYTES)))
         length = response.headers.get("Content-Length")
         if is_digits(length) and int(length) > MAX_JOURNAL_FILE_BYTES:
@@ -574,7 +575,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         except (ValueError, RecursionError):
             body = None
         if not isinstance(body, dict):
-            raise WebhooksJournalError(self.redact("{} is not a JSON object".format(description)))
+            raise WebhooksJournalException(self.redact("{} is not a JSON object".format(description)))
         return body
 
 
@@ -794,7 +795,7 @@ class _SubscriptionKind:
         return "Writing the {} {}".format(stream.object_type_id, self.label)
 
     def write(self, client, stream):
-        return client.upsert(self.body(stream, client.portal_id), self.description(stream))
+        return client.write_subscription(self.body(stream, client.portal_id), self.description(stream))
 
 
 class _ObjectSubscriptions(_SubscriptionKind):
@@ -849,16 +850,16 @@ class _AssociationSubscriptions(_SubscriptionKind):
     def write(self, client, stream):
         body = self.body(stream, client.portal_id)
         if "associatedObjectTypeIds" not in body:
-            return client.upsert(body, self.description(stream))
+            return client.write_subscription(body, self.description(stream))
         try:
-            return client.upsert(body, self.description(stream))
-        except MissingScopeError as exc:
+            return client.write_subscription(body, self.description(stream))
+        except MissingScopeException as exc:
             # Polling can't read associations of a type the app can't read either.
             # Leaving the field out matches every type, and replaces an earlier list.
             LOGGER.info("Webhooks Journal: subscribing to %s association changes of every type: %s",
                         stream.object_type_id, exc)
         every_type = {field: value for field, value in body.items() if field != "associatedObjectTypeIds"}
-        return client.upsert(every_type, self.description(stream))
+        return client.write_subscription(every_type, self.description(stream))
 
 
 OBJECT_SUBSCRIPTIONS = _ObjectSubscriptions()
@@ -923,7 +924,7 @@ def _forget_or_delete(client, kind, object_type_id, stored):
                            kind.subscription_type, object_type_id)
             return True
         client.delete_subscription(subscription_id)
-    except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
+    except (WebhooksJournalException, requests.exceptions.RequestException) as exc:
         LOGGER.warning("Webhooks Journal: could not delete %s %s for %s, which "
                        "this sync no longer uses; trying again next run: %s",
                        kind.label, subscription_id, object_type_id, client.redact(exc))
@@ -983,7 +984,7 @@ def _await_active(client, waiting):
         for key, (stream, subscription_id) in list(waiting.items()):
             try:
                 server_subscription = client.get_subscription(subscription_id)
-            except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
+            except (WebhooksJournalException, requests.exceptions.RequestException) as exc:
                 LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id,
                                client.redact(exc))
                 not_active.append(stream)
@@ -1066,7 +1067,7 @@ def _read_entries(STATE, client):
 def _journal_events(journal_file):
     events = journal_file.get("journalEvents", [])
     if not isinstance(events, list):
-        raise WebhooksJournalError("A journal file's journalEvents is not a list")
+        raise WebhooksJournalException("A journal file's journalEvents is not a list")
     return events
 
 
@@ -1077,9 +1078,9 @@ def _next_offset(client, entries, requested, read_offsets):
     """
     offset = entries[-1]["currentOffset"]
     if not is_offset(offset):
-        raise WebhooksJournalError("The journal returned an offset it does not issue")
+        raise WebhooksJournalException("The journal returned an offset it does not issue")
     if offset == requested or offset in read_offsets:
-        raise WebhooksJournalError(client.redact(
+        raise WebhooksJournalException(client.redact(
             "The journal returned offset {} again after offset {}, so reading stopped".format(
                 offset, requested)))
     read_offsets.add(offset)
@@ -1106,7 +1107,7 @@ def _read_chunk(client, entries, streams_by_type):
         compacted.extend(_compact_file(client, entry["url"], object_type_ids, associated, counts))
     LOGGER.info("Webhooks Journal: %d entries, events by outcome %s", len(entries), counts)
     if counts["other_portal"]:
-        raise WebhooksJournalError(
+        raise WebhooksJournalException(
             "The journal returned {} events for a portal other than {}, so nothing from these "
             "entries was emitted".format(counts["other_portal"], client.portal_id))
     return _collapse(compacted)
@@ -1122,10 +1123,10 @@ def _not_read_since(changes, object_type_id, read_started):
         occurred_at = changes.occurred_at.get(object_id)
         return started is None or occurred_at is None or started <= occurred_at + CLOCK_SKEW_MARGIN
 
-    upserted = [object_id for object_id in changes.upserted_ids if unread("upserted", object_id)]
+    changed = [object_id for object_id in changes.changed_ids if unread("changed", object_id)]
     deleted = [object_id for object_id in changes.deleted_ids if unread("deleted", object_id)]
-    return ObjectChanges(upserted, deleted,
-                         {object_id: changes.occurred_at.get(object_id) for object_id in upserted + deleted})
+    return ObjectChanges(changed, deleted,
+                         {object_id: changes.occurred_at.get(object_id) for object_id in changed + deleted})
 
 
 def _emit_chunk(STATE, changes, latest, streams_by_type, read_started):
@@ -1137,12 +1138,12 @@ def _emit_chunk(STATE, changes, latest, streams_by_type, read_started):
     for object_type_id, object_changes in changes.items():
         stream = streams_by_type[object_type_id]
         unread = _not_read_since(object_changes, object_type_id, read_started)
-        skipped = (len(object_changes.upserted_ids) + len(object_changes.deleted_ids)
-                   - len(unread.upserted_ids) - len(unread.deleted_ids))
+        skipped = (len(object_changes.changed_ids) + len(object_changes.deleted_ids)
+                   - len(unread.changed_ids) - len(unread.deleted_ids))
         if skipped:
             LOGGER.info("Webhooks Journal: %d %s changes were already read this run after they "
                         "occurred", skipped, stream.tap_stream_id)
-        if not unread.upserted_ids and not unread.deleted_ids:
+        if not unread.changed_ids and not unread.deleted_ids:
             continue
         started = utils.now()
         try:
@@ -1155,7 +1156,7 @@ def _emit_chunk(STATE, changes, latest, streams_by_type, read_started):
             _clear_baseline_polled(STATE, stream.tap_stream_id)
             del streams_by_type[object_type_id]
             continue
-        for bucket, object_ids in (("upserted", unread.upserted_ids), ("deleted", unread.deleted_ids)):
+        for bucket, object_ids in (("changed", unread.changed_ids), ("deleted", unread.deleted_ids)):
             for object_id in object_ids:
                 read_started[(object_type_id, bucket, object_id)] = started
     return STATE
@@ -1204,7 +1205,7 @@ def _set_up_subscriptions(STATE, client, streams):
         try:
             set_ups = [(kind, _set_up_subscription(STATE, client, stream, kind))
                        for kind in SUBSCRIPTION_KINDS if kind.wanted(stream)]
-        except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
+        except (WebhooksJournalException, requests.exceptions.RequestException) as exc:
             LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id,
                            client.redact(exc))
             # Written first, so a crash during the poll can't leave it marked.

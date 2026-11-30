@@ -138,7 +138,7 @@ class TestCollapseEvents(unittest.TestCase):
         events = [event("CREATE", 1), event("UPDATE", 2), event("UPDATE", 1), event("UPDATE", 1)]
         changes, _, counts = webhooks_journal.collapse_events(events, {"0-1"}, 123)
         self.assertEqual(changes["0-1"], ObjectChanges(["2", "1"], []))
-        self.assertEqual(counts["hydrate"], 4)
+        self.assertEqual(counts["changed"], 4)
 
     def test_delete_as_last_action_suppresses_hydration(self):
         events = [event("UPDATE", 1), event("DELETE", 1), event("UPDATE", 2)]
@@ -158,7 +158,7 @@ class TestCollapseEvents(unittest.TestCase):
         association = {"type": "association", "action": "ASSOCIATION_ADDED", "fromObjectId": 1, "toObjectId": 2}
         events = [event("UPDATE", 1), event("UPDATE", 9, "0-3"), association, "garbage", event("DELETE", 3)]
         changes, _, counts = webhooks_journal.collapse_events(events, {"0-1"}, 123)
-        self.assertEqual(counts, {"hydrate": 1, "delete": 1, "association": 0, "other_object_type": 1,
+        self.assertEqual(counts, {"changed": 1, "deleted": 1, "association": 0, "other_object_type": 1,
                                   "other_portal": 0, "unrecognized": 2})
         self.assertEqual(list(changes), ["0-1"])
 
@@ -297,7 +297,7 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
         self.subscriptions[subscription_id] = dict(subscription, **fields)
         return subscription_id
 
-    def _upserted(self, subscription_type, object_type_id):
+    def _id_to_write(self, subscription_type, object_type_id):
         live = [sid for sid, sub in self.subscriptions.items()
                 if sub["subscriptionType"] == subscription_type and sub["objectTypeId"] == object_type_id
                 and not sub["deletedAt"]]
@@ -309,13 +309,13 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
             del written["status"]
         return written
 
-    def upsert(self, body, _description):
+    def write_subscription(self, body, _description):
         object_type_id = body["objectTypeId"]
         if body["subscriptionType"] == "OBJECT":
             self.log.append(("subscribe", object_type_id))
             if object_type_id in self.failing_subscriptions:
-                raise webhooks_journal.WebhooksJournalError("HTTP 403")
-            subscription_id = self._upserted("OBJECT", object_type_id)
+                raise webhooks_journal.WebhooksJournalException("HTTP 403")
+            subscription_id = self._id_to_write("OBJECT", object_type_id)
             self.subscription(object_type_id, subscription_id, status=self.write_status)
             return self._written(subscription_id)
         associated_object_type_ids = body.get("associatedObjectTypeIds")
@@ -323,8 +323,8 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
             associated_object_type_ids = tuple(associated_object_type_ids)
         self.log.append(("subscribe_associations", object_type_id, associated_object_type_ids))
         if object_type_id in self.failing_association_subscriptions:
-            raise webhooks_journal.WebhooksJournalError("HTTP 400")
-        subscription_id = self._upserted("ASSOCIATION", object_type_id)
+            raise webhooks_journal.WebhooksJournalException("HTTP 400")
+        subscription_id = self._id_to_write("ASSOCIATION", object_type_id)
         self.association_subscription(object_type_id, associated_object_type_ids, subscription_id,
                                       status=self.write_status)
         return self._written(subscription_id)
@@ -348,7 +348,7 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
     def delete_subscription(self, subscription_id):
         self.log.append(("delete_subscription", subscription_id))
         if subscription_id in self.failing_deletes:
-            raise webhooks_journal.WebhooksJournalError("HTTP 500")
+            raise webhooks_journal.WebhooksJournalException("HTTP 500")
         self.subscriptions.pop(subscription_id, None)
 
     def redact(self, message):
@@ -906,7 +906,7 @@ class TestSubscriptionSetUp(JournalSyncTestCase):
 
         def read_once_then_fail(subscription_id):
             if not reads:
-                raise webhooks_journal.WebhooksJournalError("HTTP 403")
+                raise webhooks_journal.WebhooksJournalException("HTTP 403")
             return reads.pop()(subscription_id)
 
         client.get_subscription = read_once_then_fail
@@ -1002,7 +1002,7 @@ class TestWebhooksJournalClient(unittest.TestCase):
     def test_not_found_reading_from_earliest_is_an_error_not_an_aged_out_offset(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(404, {"category": "OBJECT_NOT_FOUND"})
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.entries_after(None)
         self.assertNotIsInstance(raised.exception, webhooks_journal.JournalOffsetNotFoundException)
 
@@ -1024,7 +1024,7 @@ class TestWebhooksJournalClient(unittest.TestCase):
         client.session.request.return_value = response(204)
         self.assertIsNone(client.latest_offset())
 
-    def test_subscription_is_upserted_for_the_portal(self, _sleep):
+    def test_subscription_is_written_for_the_portal(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(200, {"id": 1, "status": "ACTIVE"})
         self.assertEqual(write_object_subscription(client, "2-999"), {"id": 1, "status": "ACTIVE"})
@@ -1034,10 +1034,10 @@ class TestWebhooksJournalClient(unittest.TestCase):
                                           "portalId": 123, "actions": webhooks_journal.OBJECT_ACTIONS,
                                           "includeSensitivePropertiesChanged": True})
 
-    def test_upserted_subscription_without_an_id_is_an_error(self, _sleep):
+    def test_written_subscription_without_an_id_is_an_error(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(200, {})
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             write_object_subscription(client, "0-1")
 
     def test_subscription_is_read_by_id(self, _sleep):
@@ -1057,7 +1057,7 @@ class TestWebhooksJournalClient(unittest.TestCase):
     def test_failed_subscription_read_is_an_error(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(403, text="MISSING_SCOPES")
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             client.get_subscription(7)
 
     def test_failed_download_is_retried_and_never_logs_the_presigned_query_string(self, _sleep):
@@ -1066,7 +1066,7 @@ class TestWebhooksJournalClient(unittest.TestCase):
         client.session.get.side_effect = requests.exceptions.SSLError(
             "Max retries exceeded with url: /prod/123/o1.json?X-Amz-Signature=s3cr3t (Caused by SSLError)")
         with self.assertLogs("backoff", level="INFO") as logs, \
-             self.assertRaises(webhooks_journal.RetryableJournalError) as raised:
+             self.assertRaises(webhooks_journal.RetryableJournalException) as raised:
             client.download_entry(url)
         self.assertEqual(client.session.get.call_count, 5)
         self.assertIsNone(raised.exception.__context__)
@@ -1774,7 +1774,7 @@ class TestHydration(JournalConfigTestCase):
             self, _sleep, _load, write_record, _ws, _wst):
         error = {"status": "error", "category": "INTERNAL_ERROR", "context": {"ids": ["101"]}}
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"objects": [error]})
-        with self.assertRaises(journal_hydration.BatchReadError):
+        with self.assertRaises(journal_hydration.BatchReadException):
             self.journal_emit("contacts", api, ["101", "999"])
         self.assertEqual(len(api.calls), 5)
         write_record.assert_not_called()
@@ -1783,7 +1783,7 @@ class TestHydration(JournalConfigTestCase):
     def test_association_batch_read_error_other_than_not_found_is_raised(self, _sleep, _load, write_record, _ws, _wst):
         error = {"status": "error", "category": "RATE_LIMITS", "context": {"fromObjectId": ["101"]}}
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"companies": [error]})
-        with self.assertRaises(journal_hydration.BatchReadError):
+        with self.assertRaises(journal_hydration.BatchReadException):
             self.journal_emit("contacts", api, ["101"])
         write_record.assert_not_called()
 
@@ -1796,7 +1796,7 @@ class TestHydration(JournalConfigTestCase):
         journal_stream = journal_hydration.make_journal_stream(stream("contacts"), self.ctx(v3_catalog("contacts")), {}, JournalRun())
         state = journal_state(backfilled=["contacts"])
 
-        with api.patched(), self.assertRaises(journal_hydration.BatchReadError):
+        with api.patched(), self.assertRaises(journal_hydration.BatchReadException):
             webhooks_journal.sync(state, client, [journal_stream])
         self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
         self.assertEqual(backfilled(state), ["contacts"])
@@ -2154,14 +2154,14 @@ class TestEventChecks(unittest.TestCase):
         events = [event("UPDATE", 1), dict(event("UPDATE", 2), portalId=999), dict(event("UPDATE", 3), portalId="123"),
                   {key: value for key, value in event("UPDATE", 4).items() if key != "portalId"}]
         changes, _, counts = webhooks_journal.collapse_events(events, {"0-1"}, 123)
-        self.assertEqual(changes["0-1"].upserted_ids, ["1", "3"])
+        self.assertEqual(changes["0-1"].changed_ids, ["1", "3"])
         self.assertEqual(counts["other_portal"], 2)
 
     def test_object_ids_that_are_not_digits_are_unrecognized(self):
         bad = ["12a", "1/../2", "", True, -5, 1.5, None, "١٢"]
         events = [event("UPDATE", object_id) for object_id in bad] + [event("UPDATE", 12), event("UPDATE", "13")]
         changes, _, counts = webhooks_journal.collapse_events(events, {"0-1"}, 123)
-        self.assertEqual(changes["0-1"].upserted_ids, ["12", "13"])
+        self.assertEqual(changes["0-1"].changed_ids, ["12", "13"])
         self.assertEqual(counts["unrecognized"], len(bad))
 
 
@@ -2174,7 +2174,7 @@ class TestJournalValuesFromState(JournalSyncTestCase):
         client.files = {"u1": {"journalEvents": [event("UPDATE", 1), dict(event("UPDATE", 2), portalId=999)]}}
         state = journal_state(backfilled=["contacts"])
 
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1")])
 
         self.assertIn("portal other than 123", str(raised.exception))
@@ -2336,15 +2336,15 @@ class TestJournalFileDownload(unittest.TestCase):
                     "https://user@bucket.s3.amazonaws.com/f.json", "https://bucket.s3.amazonaws.com:x/f.json",
                     "https://evil.example/?h=bucket.s3.amazonaws.com", "file:///etc/passwd", None, 42):
             with self.subTest(url=url):
-                with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+                with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
                     client.download_entry(url)
-                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalError)
+                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalException)
         client.session.get.assert_not_called()
 
     def test_redirect_is_an_error_and_is_not_followed(self, _sleep):
         client = self.client()
         client.session.get.return_value = file_response(b"", 302, {"Location": "https://example.com/x"})
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertIn("redirected", str(raised.exception))
         self.assertEqual(client.session.get.call_count, 1)
@@ -2355,7 +2355,7 @@ class TestJournalFileDownload(unittest.TestCase):
                              headers={"Content-Length": str(webhooks_journal.MAX_JOURNAL_FILE_BYTES + 1)})
         body.iter_content = MagicMock()
         client.session.get.return_value = body
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertIn("larger than", str(raised.exception))
         body.iter_content.assert_not_called()
@@ -2365,7 +2365,7 @@ class TestJournalFileDownload(unittest.TestCase):
         client.session.get.return_value = file_response({"journalEvents": [event("UPDATE", i) for i in range(50)]})
         with patch.object(webhooks_journal, "MAX_JOURNAL_FILE_BYTES", 1000), \
              patch.object(webhooks_journal, "JOURNAL_FILE_CHUNK_BYTES", 256), \
-             self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+             self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertIn("larger than", str(raised.exception))
 
@@ -2375,7 +2375,7 @@ class TestJournalFileDownload(unittest.TestCase):
         client.session.get.return_value = file_response(payload, gzipped=True)
         with patch.object(webhooks_journal, "MAX_JOURNAL_FILE_BYTES", 2000), \
              patch.object(webhooks_journal, "JOURNAL_FILE_CHUNK_BYTES", 256), \
-             self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+             self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertIn("larger than", str(raised.exception))
 
@@ -2387,7 +2387,7 @@ class TestJournalFileDownload(unittest.TestCase):
         for data in (b"not json", b"[]"):
             with self.subTest(data=data):
                 client.session.get.return_value = file_response(data)
-                with self.assertRaises(webhooks_journal.WebhooksJournalError):
+                with self.assertRaises(webhooks_journal.WebhooksJournalException):
                     client.download_entry(S3_URL)
 
     def test_connection_failure_mid_file_is_retried_without_the_presigned_query(self, _sleep):
@@ -2403,7 +2403,7 @@ class TestJournalFileDownload(unittest.TestCase):
             return body
 
         client.session.get.side_effect = lambda *args, **kwargs: broken()
-        with self.assertRaises(webhooks_journal.RetryableJournalError) as raised:
+        with self.assertRaises(webhooks_journal.RetryableJournalException) as raised:
             client.download_entry(S3_URL)
         self.assertEqual(client.session.get.call_count, 5)
         for exc in exception_chain(raised.exception):
@@ -2444,7 +2444,7 @@ class TestJournalErrorRedaction(unittest.TestCase):
         for call in (lambda: client.get_subscription(7), lambda: write_object_subscription(client, "0-1"),
                      lambda: client.delete_subscription(7), client.latest_offset,
                      lambda: client.entries_after(off("o1"))):
-            with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+            with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
                 call()
             self.assert_redacted(raised.exception)
             self.assertIn("HTTP 403", str(raised.exception))
@@ -2454,7 +2454,7 @@ class TestJournalErrorRedaction(unittest.TestCase):
         client.session.request.return_value = response(200, {"results": [], "errors": [
             {"message": self.leaky_text(), "context": {"offset": [off("o1")]}}]})
         with self.assertLogs("backoff", level="INFO") as logs, \
-             self.assertRaises(webhooks_journal.RetryableJournalError) as raised:
+             self.assertRaises(webhooks_journal.RetryableJournalException) as raised:
             client.entries_after(off("o0"))
         self.assert_redacted(raised.exception)
         for message in logs.output:
@@ -2477,7 +2477,7 @@ class TestJournalErrorRedaction(unittest.TestCase):
         client = self.client()
         client.check_available()
         client.session.request.side_effect = requests.exceptions.ConnectionError(self.leaky_text())
-        with self.assertRaises(webhooks_journal.RetryableJournalError) as raised:
+        with self.assertRaises(webhooks_journal.RetryableJournalException) as raised:
             client.get_subscription(7)
         self.assert_redacted(raised.exception)
 
@@ -2529,17 +2529,17 @@ class TestMalformedResponses(unittest.TestCase):
             with self.subTest(body=page.json.return_value):
                 client = self.client(response(200, {"access_token": "cc-token", "expires_in": 1800}))
                 client.session.request.return_value = page
-                with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+                with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
                     client.entries_after(off("o0"))
-                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalError)
+                self.assertNotIsInstance(raised.exception, webhooks_journal.RetryableJournalException)
 
     def test_subscription_responses_that_are_not_json_objects_are_errors(self, _sleep):
         client = self.client(response(200, {"access_token": "cc-token", "expires_in": 1800}))
         client.session.request.return_value = response(200, ["not", "an", "object"])
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             client.get_subscription(7)
         client.session.request.return_value = response(200, {"id": "../7"})
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             write_object_subscription(client, "0-1")
 
 
@@ -2569,7 +2569,7 @@ class TestJournalClientPaths(unittest.TestCase):
     def test_failed_delete_is_an_error(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(403, text="MISSING_SCOPES")
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             client.delete_subscription(7)
 
     def test_values_in_url_paths_are_percent_encoded(self, _sleep):
@@ -2654,7 +2654,7 @@ class TestEmptyBatchAfterAnOffset(unittest.TestCase):
         client = self.client(lambda: response(200, {"results": []}),
                              lambda: response(200, entry(off("o1"), "u1")))
 
-        with self.assertRaises(webhooks_journal.RetryableJournalError):
+        with self.assertRaises(webhooks_journal.RetryableJournalException):
             client.entries_after(off("o0"))
         self.assertEqual(self.requested(client), [self.BATCH_URL, self.NEXT_URL] * 5)
 
@@ -2662,7 +2662,7 @@ class TestEmptyBatchAfterAnOffset(unittest.TestCase):
         client = self.client(lambda: response(200, {"results": []}),
                              lambda: response(403, text="MISSING_SCOPES"))
 
-        with self.assertRaises(webhooks_journal.WebhooksJournalError) as raised:
+        with self.assertRaises(webhooks_journal.WebhooksJournalException) as raised:
             client.entries_after(off("o0"))
         self.assertNotIsInstance(raised.exception, webhooks_journal.JournalOffsetNotFoundException)
         self.assertIn("HTTP 403", str(raised.exception))
@@ -2839,7 +2839,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
 
     def test_failed_delete_does_not_fail_the_sync(self, _check, delete, _js, _c, _ws):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = None
-        delete.side_effect = webhooks_journal.WebhooksJournalError("HTTP 500")
+        delete.side_effect = webhooks_journal.WebhooksJournalException("HTTP 500")
         state = journal_state(subscriptions={"0-1": 101})
         streams = self.streams()
         with patch("tap_hubspot.STREAMS", streams), self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
@@ -2929,10 +2929,10 @@ class TestAssociationEvents(unittest.TestCase):
                   event("UPDATE", 1, "0-5", occurred_at="2026-11-01T10:00:00Z"),
                   event("UPDATE", 2, "0-5", occurred_at="2026-11-01T10:01:00Z")]
         changes, latest, counts = self.collapse(events)
-        self.assertEqual(changes["0-5"].upserted_ids, ["1", "2"])
+        self.assertEqual(changes["0-5"].changed_ids, ["1", "2"])
         self.assertEqual(changes["0-5"].occurred_at["2"], utc(2026, 11, 1, 10, 5))
         self.assertEqual(latest, {"0-5": utc(2026, 11, 1, 10, 5)})
-        self.assertEqual((counts["hydrate"], counts["association"]), (2, 1))
+        self.assertEqual((counts["changed"], counts["association"]), (2, 1))
 
     def test_malformed_association_events_are_unrecognized_and_other_portals_counted(self):
         bad = [dict(association_event("ASSOCIATION_ADDED", 7, "0-5", 3, "0-1"), fromObjectId=value)
@@ -3215,7 +3215,7 @@ class TestAssociationSubscriptionClient(unittest.TestCase):
         client.session.request.return_value = response(200, {"id": 9, "status": PENDING})
         return client
 
-    def test_association_subscription_is_upserted_for_the_associated_types(self, _sleep):
+    def test_association_subscription_is_written_for_the_associated_types(self, _sleep):
         client = self.client()
         self.assertEqual(write_association_subscription(client, "0-5", ("0-1", "0-2")), {"id": 9, "status": PENDING})
         args, kwargs = client.session.request.call_args
@@ -3246,21 +3246,21 @@ class TestAssociationSubscriptionClient(unittest.TestCase):
         client = self.client()
         client.session.request.return_value = response(
             400, {"subCategory": "WebhooksJournalSnapshotErrorType.MISSING_SCOPE"}, text="Missing scope")
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             write_association_subscription(client, "2-555", None)
         self.assertEqual(client.session.request.call_count, 1)
 
     def test_other_rejected_lists_are_not_retried_for_every_type(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(400, {"category": "VALIDATION_ERROR"}, text="bad")
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             write_association_subscription(client, "0-5", ("0-1",))
         self.assertEqual(client.session.request.call_count, 1)
 
-    def test_upserted_association_subscription_without_an_id_is_an_error(self, _sleep):
+    def test_written_association_subscription_without_an_id_is_an_error(self, _sleep):
         client = self.client()
         client.session.request.return_value = response(200, {"status": "ACTIVE"})
-        with self.assertRaises(webhooks_journal.WebhooksJournalError):
+        with self.assertRaises(webhooks_journal.WebhooksJournalException):
             write_association_subscription(client, "0-5", ("0-1",))
 
 

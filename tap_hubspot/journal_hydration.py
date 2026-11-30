@@ -42,7 +42,7 @@ DEAL_ASSOCIATION_OBJECT_TYPE_IDS = {"associatedVids": "0-1", "associatedCompanyI
                                     "associatedDealIds": "0-3"}
 
 
-class BatchReadError(Exception):
+class BatchReadException(Exception):
     """A batch read reported an error other than not finding an id."""
 
 
@@ -109,7 +109,7 @@ def get_key_properties(stream_id):
 
 
 @backoff.on_exception(backoff.constant,
-                      BatchReadError,
+                      BatchReadException,
                       max_tries=5,
                       jitter=None,
                       interval=10)
@@ -123,7 +123,7 @@ def post_batch_read(url, body, params=None):
     errors = [error for error in data.get('errors') or []
               if not isinstance(error, dict) or error.get('category') != BATCH_READ_NOT_FOUND]
     if errors:
-        raise BatchReadError("Batch read {} returned errors: {}".format(url, tap.sanitize_error_message(errors)))
+        raise BatchReadException("Batch read {} returned errors: {}".format(url, tap.sanitize_error_message(errors)))
     return data
 
 
@@ -386,7 +386,7 @@ def emit_companies(STATE, ctx, stream_id, catalog, mdata, changes, ceiling, run)
     bookmark_keys = get_spec(stream_id).bookmark_keys
     schema = write_journal_schema(run, stream_id, lambda: tap.load_schema(stream_id),
                                   [bookmark_keys[0]], catalog.get('stream_alias'))
-    records = read_v1_records_by_id('companies_detail', 'company_id', changes.upserted_ids)
+    records = read_v1_records_by_id('companies_detail', 'company_id', changes.changed_ids)
     max_modified = emit_journal_records(stream_id, records, schema, mdata, catalog.get('stream_alias'),
                                         get_v1_row_modified_time)
 
@@ -424,7 +424,7 @@ def emit_deals(STATE, _ctx, stream_id, catalog, mdata, changes, ceiling, run):
                                   [bookmark_keys[0]], catalog.get('stream_alias'))
     params, v3_fields = tap.get_deals_params(mdata)
     records = []
-    for chunk in chunks(changes.upserted_ids, HYDRATION_BATCH_SIZE):
+    for chunk in chunks(changes.changed_ids, HYDRATION_BATCH_SIZE):
         chunk_records = read_deals_by_id(chunk, params)
         if v3_fields and chunk_records:
             tap.merge_responses(chunk_records, tap.process_v3_deals_records(tap.get_v3_deals(v3_fields, chunk_records)))
@@ -459,7 +459,7 @@ def v3_emitter(get_source):
         bookmark_key = spec.bookmark_keys[0]
         schema = write_journal_schema(run, stream_id, source.load_schema, [bookmark_key],
                                       catalog.get('stream_alias'))
-        records = read_v3_records_by_id(run, source, changes.upserted_ids, False, mdata, schema)
+        records = read_v3_records_by_id(run, source, changes.changed_ids, False, mdata, schema)
         if spec.reads_deleted:
             # Polling replicates these deleted records as archived ones.
             records += read_v3_records_by_id(run, source, changes.deleted_ids, True, mdata, schema)
@@ -535,7 +535,7 @@ def hydrate_and_emit(STATE, ctx, stream_id, changes, ceiling, run):
     whole. Deleted records are only emitted for streams whose polling lists them.
     """
     spec = get_spec(stream_id)
-    if not changes.upserted_ids and not (spec.reads_deleted and changes.deleted_ids):
+    if not changes.changed_ids and not (spec.reads_deleted and changes.deleted_ids):
         return STATE
     catalog = ctx.get_catalog_from_id(stream_id)
     mdata = metadata.to_map(catalog.get('metadata'))
