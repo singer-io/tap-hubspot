@@ -832,7 +832,8 @@ def sync_companies(STATE, ctx):
     # This list collects the recently modified company ids to extract `contacts_by_company` records in batch
     company_ids = []
     with bumble_bee:
-        for row in gen_request(STATE, 'companies', url, default_company_params, 'companies', 'has-more', ['offset'], ['offset']):
+        # gen_request writes each page's offset into the params, so copy them for this sync.
+        for row in gen_request(STATE, 'companies', url, dict(default_company_params), 'companies', 'has-more', ['offset'], ['offset']):
             modified_time = get_v1_modified_time(row['properties'], bookmark_field_in_record)
 
             if modified_time and modified_time >= max_bk_value:
