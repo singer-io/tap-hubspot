@@ -269,7 +269,7 @@ def _compact_events(events, object_type_ids, portal_id, associated_object_type_i
 def _occurred_order(change):
     # An event without a usable occurredAt can't be placed, so it sorts after
     # every timed one: a change it reports then isn't hidden by an older timed
-    # change to the same record, such as a DELETE before an untimed RESTORE.
+    # change to the same record.
     occurred_at = change[0]
     return (0, occurred_at) if occurred_at is not None else (1,)
 
@@ -284,10 +284,14 @@ def _collapse(compacted):
     compacted.sort(key=_occurred_order)
     last_change = {}
     latest = {}
+    # {(object type id, object id): whether it has DELETE events, whether it has others}
+    kinds = {}
     for occurred_at, action, object_type_id, object_id in compacted:
         if occurred_at is not None:
             latest[object_type_id] = occurred_at
         key = (object_type_id, object_id)
+        deleted, other = kinds.get(key, (False, False))
+        kinds[key] = (deleted or action == "DELETE", other or action != "DELETE")
         # Deleting a record removes its associations, which doesn't bring it back.
         if action in ASSOCIATION_ACTIONS and last_change.get(key, (None,))[0] == "DELETE":
             continue
@@ -298,10 +302,14 @@ def _collapse(compacted):
     changes = {}
     for (object_type_id, object_id), (action, occurred_at) in last_change.items():
         object_changes = changes.setdefault(object_type_id, ObjectChanges())
-        if action == "DELETE":
-            object_changes.deleted_ids.append(object_id)
-        else:
+        # An untimed last change may have come before the record's other ones, so
+        # when they disagree on whether it was deleted it is read both ways: the
+        # read that finds nothing is skipped.
+        both = occurred_at is None and all(kinds[(object_type_id, object_id)])
+        if action != "DELETE" or both:
             object_changes.changed_ids.append(object_id)
+        if action == "DELETE" or both:
+            object_changes.deleted_ids.append(object_id)
         object_changes.occurred_at[object_id] = occurred_at
     return changes, latest
 

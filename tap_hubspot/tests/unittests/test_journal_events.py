@@ -75,17 +75,25 @@ class TestCollapseEvents(unittest.TestCase):
         _, latest, _ = webhooks_journal.collapse_events(events, {"0-1", "0-3"}, 123)
         self.assertEqual(latest, {"0-1": utc(2026, 11, 1, 11), "0-3": utc(2026, 11, 1, 12)})
 
-    def test_untimed_restore_after_a_timed_delete_wins(self):
-        events = [event("DELETE", 1, occurred_at="2026-11-01T10:00:00Z"), event("RESTORE", 1, occurred_at=None)]
-        changes, latest, _ = webhooks_journal.collapse_events(events, {"0-1"}, 123)
-        self.assertEqual(changes["0-1"], ObjectChanges(["1"], []))
-        self.assertIsNone(changes["0-1"].occurred_at["1"])
-        self.assertEqual(latest, {"0-1": singer.utils.strptime_to_utc("2026-11-01T10:00:00Z")})
+    def test_untimed_last_change_is_read_both_ways_when_the_record_was_also_deleted_or_changed(self):
+        at = "2026-11-01T10:00:00Z"
+        for untimed, timed in ((event("RESTORE", 1, occurred_at=None), event("DELETE", 1, occurred_at=at)),
+                               (event("DELETE", 1, occurred_at=None), event("RESTORE", 1, occurred_at=at)),
+                               (event("DELETE", 1, occurred_at=""), event("UPDATE", 1, occurred_at=at)),
+                               (event("DELETE", 1, occurred_at=None),
+                                association_event("ASSOCIATION_ADDED", 1, "0-1", 9, "0-5", occurred_at=at))):
+            for events in ([timed, untimed], [untimed, timed]):
+                with self.subTest(untimed=untimed["action"], timed=timed["action"], first=events[0]["action"]):
+                    changes, latest, _ = webhooks_journal.collapse_events(events, {"0-1"}, 123, {"0-1": None})
+                    self.assertEqual(changes["0-1"], ObjectChanges(["1"], ["1"]))
+                    self.assertIsNone(changes["0-1"].occurred_at["1"])
+                    self.assertEqual(latest, {"0-1": singer.utils.strptime_to_utc(at)})
 
-    def test_untimed_event_wins_over_a_timed_one_listed_after_it(self):
-        events = [event("RESTORE", 1, occurred_at=""), event("DELETE", 1, occurred_at="2026-11-01T10:00:00Z")]
+    def test_untimed_last_change_agreeing_with_the_records_other_changes_is_read_one_way(self):
+        events = [event("UPDATE", 1, occurred_at=None), event("UPDATE", 1, occurred_at="2026-11-01T10:00:00Z"),
+                  event("DELETE", 2, occurred_at=None), event("DELETE", 2, occurred_at="2026-11-01T10:00:00Z")]
         changes, _, _ = webhooks_journal.collapse_events(events, {"0-1"}, 123)
-        self.assertEqual(changes["0-1"], ObjectChanges(["1"], []))
+        self.assertEqual(changes["0-1"], ObjectChanges(["1"], ["2"]))
 
 
 class TestEventValidation(unittest.TestCase):
