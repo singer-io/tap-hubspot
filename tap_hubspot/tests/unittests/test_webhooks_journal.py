@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import datetime
 import gzip
@@ -1093,9 +1094,10 @@ class JournalConfigTestCase(unittest.TestCase):
                                    "start_date": "2020-01-01T00:00:00Z",
                                    "webhooks_journal_streams": "contacts,deals"})
 
-        patcher = patch.object(tap_hubspot, "TOKEN_PORTAL_ID", 123)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (patch.object(tap_hubspot, "TOKEN_PORTAL_ID", 123),
+                        patch.dict(tap_hubspot.ASSOCIATION_TYPE_NAMES, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         tap_hubspot.CONFIG.clear()
@@ -1135,6 +1137,11 @@ class TestGetJournalStreams(JournalConfigTestCase):
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
             result = tap_hubspot.get_journal_streams({}, [stream("owners")], self.ctx(), [])
         self.assertEqual(result, ([], None))
+
+    def test_association_type_names_are_read_again_each_sync(self, _check):
+        tap_hubspot.ASSOCIATION_TYPE_NAMES[("contacts", "companies")] = {"1": "contact_to_company"}
+        tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+        self.assertEqual(tap_hubspot.ASSOCIATION_TYPE_NAMES, {})
 
     def test_custom_objects_use_the_object_type_id_from_the_schemas_response(self, _check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = ["cars"]
@@ -1226,27 +1233,81 @@ def assoc(*items):
     return {"results": [{"id": object_id, "type": type_name} for object_id, type_name in items]}
 
 
+# How the v4 associations batch read reports each association type the fixtures use.
+TYPE_IDS = {
+    "contact_to_company": ("HUBSPOT_DEFINED", 1),
+    "contact_to_company_unlabeled": ("HUBSPOT_DEFINED", 279),
+    "billing_contact_to_company": ("HUBSPOT_DEFINED", 931),
+    "contact_to_deal": ("HUBSPOT_DEFINED", 4),
+    "contact_to_ticket": ("HUBSPOT_DEFINED", 15),
+    "ticket_to_contact": ("HUBSPOT_DEFINED", 16),
+    "ticket_to_company": ("HUBSPOT_DEFINED", 26),
+    "ticket_to_company_unlabeled": ("HUBSPOT_DEFINED", 339),
+    "escalation_company": ("USER_DEFINED", 21),
+    "reseller": ("USER_DEFINED", 23),
+    "car_to_contact": ("USER_DEFINED", 13),
+    "partner_sync": ("INTEGRATOR_DEFINED", 40),
+}
+
+
+def v4_row(object_id, results):
+    """
+    List endpoint entries as a v4 batch read row: grouped by associated id, in an
+    order unlike the list endpoint's, so a rebuild has to put them back in order.
+    """
+    by_id = {}
+    for item in results:
+        category, type_id = TYPE_IDS[item["type"]]
+        by_id.setdefault(item["id"], []).append({"category": category, "typeId": type_id, "label": None})
+    return {"from": {"id": object_id},
+            "to": [{"toObjectId": int(to_id), "associationTypes": types[::-1]}
+                   for to_id, types in reversed(list(by_id.items()))]}
+
+
 class FakeBatchApi:
     """
-    Serves the CRM v3 object batch read and the v3 associations batch read for a
-    set of records, as the endpoints would: objects without associations, and one
-    row per object that has associations of the requested type. An id with
+    Serves the CRM v3 object batch read, the v4 associations batch read, the v3
+    association types read and the v3 read by id for a set of records, as the
+    endpoints would. Associations are given in the list endpoint's shape, by
+    association to-type and record id. One given with paging stands for more than
+    the list endpoint returns, so the v4 batch read returns one more. An id with
     nothing to return gets a not-found error in a 207 response.
     """
 
-    def __init__(self, records, associations_by_path_type, forbidden=(), extra_errors=None):
+    def __init__(self, records, associations_by_path_type, forbidden=(), extra_errors=None, types=None, paged=()):
         self.records = {record["id"]: record for record in records}
         self.associations = associations_by_path_type
-        # Paths (the object read, or an association to-type) answered with HTTP 403.
+        # Paths answered with HTTP 403: the object read ("objects"), an association
+        # to-type's batch read ("deals"), its types ("types/deals"), or the read by id ("get").
         self.forbidden = set(forbidden)
         # {path: [error]} added to every response for that path.
         self.extra_errors = extra_errors or {}
+        # {to-type: [{"id", "name"}]} for the types read; by default every type in TYPE_IDS.
+        self.types = types or {}
+        # (to-type, record id) pairs whose v4 batch read row has a next page.
+        self.paged = set(paged)
         self.calls = []
+        self.get_calls = []
+
+    def patched(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("tap_hubspot.post_search_endpoint", side_effect=self))
+        stack.enter_context(patch("tap_hubspot.request", side_effect=self.get))
+        return stack
+
+    def v4_results(self, path, object_id):
+        listed = self.associations.get(path, {}).get(object_id)
+        if not listed:
+            return None
+        results = list(listed["results"])
+        if "paging" in listed:
+            results.append({"id": str(max(int(item["id"]) for item in results) + 1), "type": results[-1]["type"]})
+        return results
 
     def __call__(self, url, body, params=None, forbidden_as_unavailable=False):
         self.calls.append((url, body, params))
         ids = [item["id"] for item in body["inputs"]]
-        is_association = "/crm/v3/associations/" in url
+        is_association = "/crm/v4/associations/" in url
         path = url.split("/")[-3] if is_association else "objects"
         if path in self.forbidden:
             if forbidden_as_unavailable:
@@ -1255,10 +1316,12 @@ class FakeBatchApi:
         results, missing = [], []
         for object_id in ids:
             if is_association:
-                to_list = self.associations.get(path, {}).get(object_id)
+                to_list = self.v4_results(path, object_id)
                 if to_list:
-                    results.append({"from": {"id": object_id}, "to": to_list["results"],
-                                    **({"paging": to_list["paging"]} if "paging" in to_list else {})})
+                    row = v4_row(object_id, to_list)
+                    if (path, object_id) in self.paged:
+                        row["paging"] = {"next": {"after": "v4-cursor"}}
+                    results.append(row)
                 else:
                     missing.append({"status": "error", "category": "OBJECT_NOT_FOUND",
                                     "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
@@ -1275,8 +1338,36 @@ class FakeBatchApi:
             body.update(numErrors=len(errors), errors=errors)
         return response(207 if errors else 200, body)
 
+    def get(self, url, params=None, missing_ok=False):
+        self.get_calls.append((url, params))
+        if url.endswith("/types"):
+            path = url.split("/")[-2]
+            if "types/" + path in self.forbidden:
+                raise tap_hubspot.SourceUnavailableException(b'{"category": "MISSING_SCOPES"}')
+            types = self.types.get(path, [{"id": str(type_id), "name": name}
+                                          for name, (_, type_id) in TYPE_IDS.items()])
+            return response(200, {"results": types})
+        if "get" in self.forbidden:
+            raise tap_hubspot.SourceUnavailableException(b'{"category": "MISSING_SCOPES"}')
+        object_id = url.split("/")[-1]
+        if object_id not in self.records:
+            return None if missing_ok else response(404)
+        associations = {}
+        for to_type in params["associations"].split(","):
+            listed = self.associations.get(to_type, {}).get(object_id)
+            if listed:
+                associations[tap_hubspot.ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)] = copy.deepcopy(listed)
+        return response(200, {"id": object_id, "properties": {}, **({"associations": associations} if associations else {})})
+
     def association_calls(self):
-        return [url for url, _, _ in self.calls if "/crm/v3/associations/" in url]
+        return [url for url, _, _ in self.calls if "/crm/v4/associations/" in url]
+
+    def types_calls(self):
+        return [url for url, _ in self.get_calls if url.endswith("/types")]
+
+    def by_id_calls(self):
+        return [(url.split("/")[-1], params["associations"]) for url, params in self.get_calls
+                if not url.endswith("/types")]
 
 
 def contact(object_id, associations=None):
@@ -1296,7 +1387,7 @@ CAPPED_COMPANIES = {
 }
 CONTACT_ROWS = [
     contact("101", {"companies": assoc(("7", "contact_to_company"), ("7", "contact_to_company_unlabeled")),
-                    "deals": assoc(("9", "contact_to_deal"), ("3", "contact_to_deal")),
+                    "deals": assoc(("3", "contact_to_deal"), ("9", "contact_to_deal")),
                     "tickets": assoc(("11", "contact_to_ticket"))}),
     contact("102"),
     contact("103", {"companies": CAPPED_COMPANIES}),
@@ -1328,7 +1419,7 @@ class TestHydration(JournalConfigTestCase):
         polled = self.polled(tap_hubspot.sync_contacts, "contacts", CONTACT_ROWS, write_record)
 
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
                                          ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), {})
 
@@ -1343,6 +1434,10 @@ class TestHydration(JournalConfigTestCase):
         self.assertEqual(api.association_calls(),
                          [tap_hubspot.get_url("associations_batch_read", from_type="contacts", to_type=to_type)
                           for to_type in ("tickets", "companies", "deals")])
+        self.assertEqual(api.types_calls(),
+                         [tap_hubspot.get_url("association_types", from_type="contacts", to_type=to_type)
+                          for to_type in ("tickets", "companies", "deals")])
+        self.assertEqual(api.by_id_calls(), [])
 
     def test_tickets_map_singular_association_params_to_the_list_keys(self, _load, write_record, _ws, _wst):
         rows = [dict(contact("201", {"contacts": assoc(("5", "ticket_to_contact")),
@@ -1354,7 +1449,7 @@ class TestHydration(JournalConfigTestCase):
 
         api = FakeBatchApi(rows, {"contact": {"201": rows[0]["associations"]["contacts"]},
                                   "company": {"201": rows[0]["associations"]["companies"]}})
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
                                          ObjectChanges(["201", "202"], []), utc(2026, 11, 2), {})
 
@@ -1366,7 +1461,7 @@ class TestHydration(JournalConfigTestCase):
     def test_custom_objects_read_associations_from_the_qualified_type(self, _load, _wr, _ws, _wst):
         schema = schema_with_association_keys(shared_association_keys("shared/custom_objects"))
         api = FakeBatchApi([contact("301")], {"contacts": {"301": assoc(("5", "car_to_contact"))}})
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("cars", schema=schema)), "cars",
                                          ObjectChanges(["301"], []), utc(2026, 11, 2), {})
         self.assertEqual(api.calls[0][0], tap_hubspot.get_url("custom_objects", object_name="cars") + "/batch/read")
@@ -1376,6 +1471,122 @@ class TestHydration(JournalConfigTestCase):
                          ["emails", "meetings", "notes", "tasks", "calls", "contacts", "companies", "deals",
                           "tickets"])
         self.assertTrue(all("/associations/p_cars/" in url for url in api.association_calls()))
+
+    def hydrate_tickets(self, api, ids, write_record):
+        with api.patched():
+            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
+                                         ObjectChanges(ids, []), utc(2026, 11, 2), {})
+        return {record["id"]: record for _, record in records_written(write_record)}
+
+    def test_every_association_type_is_kept_in_the_list_endpoints_order(self, _load, write_record, _ws, _wst):
+        # Primary and unlabeled to the same company; a company with only unlabeled and
+        # user-defined types; a ticket with no primary company at all. The list endpoint
+        # orders entries by category, then type id, then associated id.
+        rows = [contact("201", {"companies": assoc(("10", "ticket_to_company"),
+                                                   ("9", "ticket_to_company_unlabeled"),
+                                                   ("10", "ticket_to_company_unlabeled"),
+                                                   ("9", "escalation_company"), ("10", "reseller"))}),
+                contact("202", {"companies": assoc(("12", "ticket_to_company_unlabeled"),
+                                                   ("12", "escalation_company"))}),
+                contact("203", {"companies": assoc(("8", "ticket_to_company"), ("8", "ticket_to_company_unlabeled")),
+                                "contacts": assoc(("5", "ticket_to_contact"), ("6", "ticket_to_contact"))})]
+        polled = self.polled(tap_hubspot.sync_tickets, "tickets", rows, write_record)[:len(rows)]
+
+        api = FakeBatchApi(rows, {"company": {row["id"]: row["associations"]["companies"] for row in rows},
+                                  "contact": {"203": rows[2]["associations"]["contacts"]}})
+        self.hydrate_tickets(api, ["201", "202", "203"], write_record)
+
+        self.assertEqual(records_written(write_record), polled)
+        self.assertEqual(api.by_id_calls(), [])
+
+    def test_association_types_are_read_once_per_pair_per_sync(self, _load, write_record, _ws, _wst):
+        ids = [str(i) for i in range(150)]
+        companies = {object_id: assoc(("7", "ticket_to_company")) for object_id in ids}
+        api = FakeBatchApi([contact(object_id) for object_id in ids], {"company": companies})
+        catalog, run_schemas = v3_catalog("tickets"), {}
+        with api.patched():
+            for _ in range(2):
+                tap_hubspot.hydrate_and_emit({}, self.ctx(catalog), "tickets", ObjectChanges(ids, []),
+                                             utc(2026, 11, 2), run_schemas)
+        # Two chunks of ids, twice: four batch reads of company associations, one types read.
+        self.assertEqual(api.association_calls().count(
+            tap_hubspot.get_url("associations_batch_read", from_type="tickets", to_type="company")), 4)
+        self.assertEqual(api.types_calls(),
+                         [tap_hubspot.get_url("association_types", from_type="tickets", to_type="company")])
+
+    def test_types_are_not_read_for_pairs_without_associations(self, _load, write_record, _ws, _wst):
+        api = FakeBatchApi([contact("201")], {"contact": {"201": assoc(("5", "ticket_to_contact"))}})
+        self.hydrate_tickets(api, ["201"], write_record)
+        self.assertEqual(api.types_calls(),
+                         [tap_hubspot.get_url("association_types", from_type="tickets", to_type="contact")])
+
+    def test_associations_past_the_list_endpoints_limit_are_cut_where_it_pages(
+            self, _load, write_record, _ws, _wst):
+        # The list endpoint pages one ordered run of entries across every type.
+        capped = {"results": ([{"id": str(i), "type": "ticket_to_company"} for i in (1, 2)] +
+                              [{"id": str(i), "type": "ticket_to_company_unlabeled"} for i in range(1, 99)]),
+                  "paging": {"next": {"after": "opaque", "link": "https://api.hubapi.com/next"}}}
+        rows = [contact("201", {"companies": capped}), contact("202", {"companies": assoc(("7", "ticket_to_company"))})]
+        polled = self.polled(tap_hubspot.sync_tickets, "tickets", rows, write_record)[:len(rows)]
+
+        api = FakeBatchApi(rows, {"company": {row["id"]: row["associations"]["companies"] for row in rows}})
+        self.hydrate_tickets(api, ["201", "202"], write_record)
+
+        self.assertEqual(records_written(write_record), polled)
+        self.assertEqual(api.by_id_calls(), [])
+
+    def test_a_paged_association_batch_read_row_is_read_by_id_for_that_type(self, _load, write_record, _ws, _wst):
+        rows = [contact("201", {"companies": assoc(("7", "ticket_to_company")),
+                                "contacts": assoc(("5", "ticket_to_contact"))}),
+                contact("202", {"companies": assoc(("8", "ticket_to_company"))})]
+        polled = self.polled(tap_hubspot.sync_tickets, "tickets", rows, write_record)[:len(rows)]
+
+        api = FakeBatchApi(rows, {"company": {row["id"]: row["associations"]["companies"] for row in rows},
+                                  "contact": {"201": rows[0]["associations"]["contacts"]}},
+                           paged={("company", "201")})
+        self.hydrate_tickets(api, ["201", "202"], write_record)
+
+        self.assertEqual(records_written(write_record), polled)
+        self.assertEqual(api.by_id_calls(), [("201", "company")])
+        self.assertEqual(api.get_calls[-1][1], {"associations": "company", "archived": False})
+
+    def test_type_ids_without_a_single_name_are_read_by_id(self, _load, write_record, _ws, _wst):
+        rows = [contact("201", {"companies": assoc(("7", "ticket_to_company"), ("7", "escalation_company"))}),
+                contact("202", {"companies": assoc(("8", "ticket_to_company"))}),
+                contact("203", {"companies": assoc(("9", "reseller"))}),
+                contact("204", {"companies": assoc(("6", "partner_sync"))})]
+        # 21 is listed twice and 23 not at all, as for a label made after the types were read.
+        # 40's category has no known place in the list endpoint's order.
+        types = {"company": [{"id": "26", "name": "ticket_to_company"}, {"id": "21", "name": "escalation_company"},
+                             {"id": "21", "name": "other_label"}, {"id": "40", "name": "partner_sync"}]}
+        api = FakeBatchApi(rows, {"company": {row["id"]: row["associations"]["companies"] for row in rows}},
+                           types=types)
+        by_id = self.hydrate_tickets(api, ["201", "202", "203", "204"], write_record)
+
+        self.assertEqual(api.by_id_calls(), [("201", "company"), ("203", "company"), ("204", "company")])
+        self.assertEqual({object_id: record["associations"]["companies"] for object_id, record in by_id.items()},
+                         {row["id"]: row["associations"]["companies"] for row in rows})
+
+    def test_forbidden_association_types_read_leaves_the_type_out(self, _load, write_record, _ws, _wst):
+        rows = [contact("201", {"companies": assoc(("7", "ticket_to_company")),
+                                "contacts": assoc(("5", "ticket_to_contact"))})]
+        api = FakeBatchApi(rows, {"company": {"201": rows[0]["associations"]["companies"]},
+                                  "contact": {"201": rows[0]["associations"]["contacts"]}},
+                           forbidden={"types/company"})
+        with self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
+            by_id = self.hydrate_tickets(api, ["201"], write_record)
+        self.assertEqual(set(by_id["201"]["associations"]), {"contacts"})
+        self.assertIn("company", "".join(logs.output))
+
+    def test_forbidden_read_by_id_leaves_the_type_out(self, _load, write_record, _ws, _wst):
+        rows = [contact("201", {"companies": assoc(("7", "ticket_to_company")),
+                                "contacts": assoc(("5", "ticket_to_contact"))})]
+        api = FakeBatchApi(rows, {"company": {"201": rows[0]["associations"]["companies"]},
+                                  "contact": {"201": rows[0]["associations"]["contacts"]}},
+                           forbidden={"get"}, paged={("company", "201")})
+        with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
+            by_id = self.hydrate_tickets(api, ["201"], write_record)
+        self.assertEqual(set(by_id["201"]["associations"]), {"contacts"})
 
     def test_contacts_read_only_the_association_types_polling_emits(self, load, write_record, _ws, _wst):
         # The contacts schema keeps contacts, deals and tickets associations, and polling asks
@@ -1390,7 +1601,7 @@ class TestHydration(JournalConfigTestCase):
         write_record.reset_mock()
 
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(catalog), "contacts",
                                          ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), {})
 
@@ -1411,7 +1622,7 @@ class TestHydration(JournalConfigTestCase):
         schema = schema_with_association_keys(shared_association_keys("contacts"))
         load.side_effect = lambda stream_id: copy.deepcopy(schema)
         api = FakeBatchApi(CONTACT_ROWS[:1], CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", schema=schema)), "contacts",
                                          ObjectChanges(["101"], []), utc(2026, 11, 2), {})
         self.assertEqual([url.split("/")[-3] for url in api.association_calls()], ["tickets", "deals"])
@@ -1419,7 +1630,7 @@ class TestHydration(JournalConfigTestCase):
     def test_batches_100_ids_and_skips_associations_when_not_emitted(self, _load, write_record, _ws, _wst):
         ids = [str(i) for i in range(150)]
         api = FakeBatchApi([contact(i) for i in ids], CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", associations_selected=False)),
                                          "contacts", ObjectChanges(ids, []), utc(2026, 11, 2), {})
 
@@ -1432,7 +1643,7 @@ class TestHydration(JournalConfigTestCase):
 
     def test_ids_missing_from_the_batch_read_are_skipped(self, _load, write_record, _ws, _wst):
         api = FakeBatchApi([CONTACT_ROWS[0]], CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
                                          ObjectChanges(["999", "101"], []), utc(2026, 11, 2), {})
         self.assertEqual([record["id"] for _, record in records_written(write_record)], ["101"])
@@ -1440,7 +1651,7 @@ class TestHydration(JournalConfigTestCase):
 
     def test_nothing_is_read_when_no_ids_were_found(self, _load, write_record, _ws, _wst):
         api = FakeBatchApi([], CONTACT_ASSOCIATIONS)
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
                                          ObjectChanges(["999"], []), utc(2026, 11, 2), {})
         self.assertEqual(len(api.calls), 1)
@@ -1456,7 +1667,7 @@ class TestHydration(JournalConfigTestCase):
     def test_deleted_tickets_are_read_as_archived_like_polling_does(self, _load, write_record, _ws, _wst):
         archived = dict(contact("101"), archived=True)
         api = FakeBatchApi([archived], {})
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
                                          ObjectChanges([], ["101"]), utc(2026, 11, 2), {})
         url, _, params = api.calls[0]
@@ -1469,7 +1680,7 @@ class TestHydration(JournalConfigTestCase):
         state = {"bookmarks": {"contacts": {"updatedAt": "2026-10-01T00:00:00.000000Z"}}}
 
         def hydrate(state, row, ceiling):
-            with patch("tap_hubspot.post_search_endpoint", side_effect=FakeBatchApi([row], {})):
+            with FakeBatchApi([row], {}).patched():
                 return tap_hubspot.hydrate_and_emit(state, ctx, "contacts", ObjectChanges([row["id"]], []),
                                                     ceiling, {})
 
@@ -1496,7 +1707,7 @@ class TestHydration(JournalConfigTestCase):
         ctx = self.ctx(v3_catalog("contacts"))
         run_schemas = {}
         for _ in range(2):
-            with patch("tap_hubspot.post_search_endpoint", side_effect=FakeBatchApi([contact("101")], {})):
+            with FakeBatchApi([contact("101")], {}).patched():
                 tap_hubspot.hydrate_and_emit({}, ctx, "contacts", ObjectChanges(["101"], []),
                                              utc(2026, 11, 2), run_schemas)
         write_schema.assert_called_once()
@@ -1506,7 +1717,7 @@ class TestHydration(JournalConfigTestCase):
 
     def journal_emit(self, stream_id, api, ids):
         journal_stream = tap_hubspot.make_journal_stream(stream(stream_id), self.ctx(v3_catalog(stream_id)), [], {})
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api):
+        with api.patched():
             return journal_stream.emit({}, ObjectChanges(ids, []), utc(2026, 11, 2))
 
     def test_forbidden_record_batch_read_makes_the_stream_unavailable_without_retrying(
@@ -1555,8 +1766,7 @@ class TestHydration(JournalConfigTestCase):
         journal_stream = tap_hubspot.make_journal_stream(stream("contacts"), self.ctx(v3_catalog("contacts")), [], {})
         state = journal_state(backfilled=["contacts"])
 
-        with patch("tap_hubspot.post_search_endpoint", side_effect=api), \
-             self.assertRaises(tap_hubspot.BatchReadError):
+        with api.patched(), self.assertRaises(tap_hubspot.BatchReadError):
             webhooks_journal.sync(state, client, [journal_stream])
         self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
         self.assertEqual(backfilled(state), ["contacts"])

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import collections
 import datetime
 import pytz
 import itertools
@@ -65,6 +66,12 @@ BATCH_READ_NOT_FOUND = "OBJECT_NOT_FOUND"
 # plural form, which differs from some of the names the streams request them by.
 ASSOCIATION_RESPONSE_KEYS = {"contact": "contacts", "company": "companies",
                              "conversations": "conversation sessions"}
+# The list endpoint orders inline associations by category, then type id, then
+# associated id, and returns the first this many per associated type.
+ASSOCIATION_CATEGORY_ORDER = {"HUBSPOT_DEFINED": 0, "USER_DEFINED": 1}
+LIST_ASSOCIATIONS_LIMIT = 100
+# {(from_type, to_type): {type id: list endpoint type name}}, read once per sync.
+ASSOCIATION_TYPE_NAMES = {}
 # The keys each journal stream's polling sync reads its bookmark from, in the order it tries them.
 V1_BOOKMARK_KEYS = ('property_hs_lastmodifieddate', 'hs_lastmodifieddate')
 V3_BOOKMARK_KEYS = ('updatedAt',)
@@ -137,7 +144,8 @@ ENDPOINTS = {
     "companies_recent":     "/companies/v2/companies/recent/modified",
     "companies_detail":     "/companies/v2/companies/{company_id}",
     "contacts_by_company_v3": "/crm/v3/associations/company/contact/batch/read",
-    "associations_batch_read": "/crm/v3/associations/{from_type}/{to_type}/batch/read",
+    "associations_batch_read": "/crm/v4/associations/{from_type}/{to_type}/batch/read",
+    "association_types":    "/crm/v3/associations/{from_type}/{to_type}/types",
 
     "deals_properties":     "/properties/v1/deals/properties",
     "deals_all":            "/deals/v1/deal/paged",
@@ -1712,12 +1720,74 @@ def get_emitted_association_types(association_types, schema):
             if ASSOCIATION_RESPONSE_KEYS.get(name, name) in keys
             or any(re.match(pattern, ASSOCIATION_RESPONSE_KEYS.get(name, name)) for pattern in patterns)]
 
+def get_association_type_names(from_type, to_type):
+    """
+    The list endpoint's name for each of a pair's association types, by type id,
+    read once per sync. An id listed more than once has no single name, so it is
+    left out and records with that type are read the way polling reads them.
+    """
+    key = (from_type, to_type)
+    if key not in ASSOCIATION_TYPE_NAMES:
+        url = get_url('association_types', from_type=from_type, to_type=to_type)
+        types = request(url).json().get('results') or []
+        id_counts = collections.Counter(str(association_type['id']) for association_type in types)
+        ASSOCIATION_TYPE_NAMES[key] = {str(association_type['id']): association_type['name']
+                                       for association_type in types
+                                       if id_counts[str(association_type['id'])] == 1}
+    return ASSOCIATION_TYPE_NAMES[key]
+
+def build_list_associations(row, type_names):
+    """
+    A v4 associations batch read row in the list endpoint's shape: one entry per
+    associated record and association type, in the list endpoint's order, cut at
+    its limit. Past the limit the list endpoint also returns a paging cursor, which
+    no schema emits. None when the row can't be matched: a paged row may lack
+    entries that sort into the first page, and a type without a known name or
+    category can't be named or placed.
+    """
+    if row.get('paging'):
+        return None
+    entries = []
+    for associated in row['to']:
+        for association_type in associated['associationTypes']:
+            name = type_names.get(str(association_type['typeId']))
+            category = ASSOCIATION_CATEGORY_ORDER.get(association_type['category'])
+            if name is None or category is None:
+                return None
+            entries.append(((category, int(association_type['typeId']), int(associated['toObjectId'])),
+                            {'id': str(associated['toObjectId']), 'type': name}))
+    entries.sort(key=lambda entry: entry[0])
+    return {'results': [entry for _, entry in entries[:LIST_ASSOCIATIONS_LIMIT]]}
+
+def add_associations_read_by_id(url, from_type, record, to_types, archived):
+    """Add the list endpoint's associations of to_types to a record, from the v3 read by id."""
+    path_id = urllib.parse.quote(str(record['id']), safe='')
+    try:
+        resp = request(f"{url}/{path_id}", {'associations': ','.join(to_types), 'archived': archived},
+                       missing_ok=True)
+    except SourceUnavailableException as ex:
+        LOGGER.warning("Leaving %s associations out of %s record %s: %s",
+                       ",".join(to_types), from_type, record['id'], sanitize_error_message(ex))
+        return
+    if resp is None:
+        LOGGER.warning("Leaving %s associations out of %s record %s: it was not found",
+                       ",".join(to_types), from_type, record['id'])
+        return
+    associations = resp.json().get('associations') or {}
+    for to_type in to_types:
+        key = ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)
+        if key in associations:
+            record['associations'][key] = associations[key]
+
 def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata, schema):
     """
     Batch read v3 records with the properties and associations of the stream's list
-    request, and rebuild them in the list endpoint's shape. Both endpoints take
-    associations from the same first page per type (capped, in the same order),
-    so each `to` list is used as is. Ids the batch read doesn't return are skipped.
+    request, and rebuild them in the list endpoint's shape. Associations come from
+    the v4 batch read, which returns every association type of a pair, where the v3
+    one leaves out unlabeled and user-defined types. A record whose associations of
+    a type can't be rebuilt is read on its own for that type, from the v3 read by
+    id, which returns them as the list endpoint does. Ids the batch read doesn't
+    return are skipped.
     """
     records = []
     properties = [name for name in params['properties'].split(',') if name]
@@ -1735,33 +1805,42 @@ def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata, s
         data = post_batch_read(url + '/batch/read', body, params={'archived': archived})
         by_id = {record['id']: record for record in data.get('results', [])}
         found_ids = [object_id for object_id in chunk if object_id in by_id]
+        read_alone = {}
 
         for to_type in association_types:
-            assoc_ids = found_ids if to_type in emitted_types else [
+            emitted = to_type in emitted_types
+            assoc_ids = found_ids if emitted else [
                 object_id for object_id in found_ids if 'associations' not in by_id[object_id]]
-            if assoc_ids:
-                assoc_url = get_url('associations_batch_read', from_type=from_type, to_type=to_type)
-                assoc_body = {'inputs': [{'id': object_id} for object_id in assoc_ids]}
-                try:
-                    assoc_rows = post_batch_read(assoc_url, assoc_body).get('results', [])
-                except SourceUnavailableException as ex:
-                    # A token that can't read a type gets no rows for it, so the type's
-                    # key is left out, as it is for records without associations.
-                    LOGGER.warning("Leaving %s associations out of %s records: %s",
-                                   to_type, from_type, sanitize_error_message(ex))
+            if not assoc_ids:
+                continue
+            assoc_url = get_url('associations_batch_read', from_type=from_type, to_type=to_type)
+            assoc_body = {'inputs': [{'id': object_id} for object_id in assoc_ids]}
+            try:
+                # The list endpoint leaves out types with no associations, and the
+                # whole field when there are none, which the batch read matches by
+                # returning no row for that id.
+                assoc_rows = [row for row in post_batch_read(assoc_url, assoc_body).get('results', [])
+                              if row.get('to') and str(row['from']['id']) in by_id]
+                type_names = get_association_type_names(from_type, to_type) if emitted and assoc_rows else {}
+            except SourceUnavailableException as ex:
+                # A token that can't read a type gets no rows for it, so the type's
+                # key is left out, as it is for records without associations.
+                LOGGER.warning("Leaving %s associations out of %s records: %s",
+                               to_type, from_type, sanitize_error_message(ex))
+                continue
+            for row in assoc_rows:
+                record = by_id[str(row['from']['id'])]
+                associations = record.setdefault('associations', {})
+                if not emitted:
                     continue
-                for row in assoc_rows:
-                    record = by_id.get(str(row['from']['id']))
-                    if record is None:
-                        continue
-                    associations = {'results': row['to']}
-                    if row.get('paging'):
-                        associations['paging'] = row['paging']
-                    # The list endpoint leaves out types with no associations, and the
-                    # whole field when there are none, which the batch read matches by
-                    # returning no row for that id.
-                    key = ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)
-                    record.setdefault('associations', {})[key] = associations
+                rebuilt = build_list_associations(row, type_names)
+                if rebuilt is None:
+                    read_alone.setdefault(record['id'], []).append(to_type)
+                else:
+                    associations[ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)] = rebuilt
+
+        for object_id, to_types in read_alone.items():
+            add_associations_read_by_id(url, from_type, by_id[object_id], to_types, archived)
 
         records.extend(by_id[object_id] for object_id in found_ids)
     return records
@@ -2022,6 +2101,7 @@ def get_journal_streams(STATE, selected_streams, ctx, custom_objects):
         return [], None
 
     run_schemas = {}
+    ASSOCIATION_TYPE_NAMES.clear()
     return [make_journal_stream(stream, ctx, custom_objects, run_schemas) for stream in streams], client
 
 def run_stream_sync(STATE, ctx, stream, custom_objects):
