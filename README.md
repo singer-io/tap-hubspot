@@ -42,9 +42,9 @@ To run `tap-hubspot` with the configuration file, use this command:
 
 ## Webhooks Journal mode (optional)
 
-The `contacts`, `companies`, `deals`, `tickets` and custom object streams can learn which records changed from HubSpot's [Webhooks Journal](https://developers.hubspot.com/docs/api-reference/latest/webhooks-journal/guide) instead of paging through every record on each sync. The changed records are read from the same endpoints polling uses, so emitted records, schemas, key properties and state are unchanged, and you can switch a stream back to polling at any time.
+The `contacts`, `companies`, `deals`, `tickets` and custom object streams can learn which records changed from HubSpot's [Webhooks Journal](https://developers.hubspot.com/docs/api-reference/latest/webhooks-journal/guide) instead of paging through every record on each sync. The changed records are read from the same endpoints polling uses, so emitted records, schemas and key properties are unchanged. Each stream's bookmark keeps advancing, at least five minutes behind the newest change read from the journal, so you can switch a stream back to polling at any time and it resumes incrementally.
 
-Journal mode saves the most API calls when a small share of a stream's records change between syncs. Changed contacts, tickets and custom objects are read in batches of 100, but changed companies and deals are read one request per record, so a sync where most companies or deals changed can cost more than polling. It also picks up changes polling can miss: association-only changes (adding or removing an association doesn't always change a record's last modified time) and ticket archives.
+Journal mode saves the most API calls when a small share of a stream's records change between syncs. Changed contacts, tickets and custom objects are read in batches of 100 (associations are read one record at a time for a type whose association types the app can't read, or that the batch read can't return in full), but changed companies and deals are read one request per record, so a sync where most companies or deals changed can cost more than polling. It also picks up changes polling can miss: association-only changes (adding or removing an association doesn't always change a record's last modified time) and ticket archives.
 
 Opt in per stream with `webhooks_journal_streams`, as a JSON list or a comma-separated string. Custom object streams are listed by their stream name:
 
@@ -63,10 +63,10 @@ Requirements:
 How it behaves:
 
 - The first sync of a stream in journal mode does a "baseline poll" once, waiting first for its subscriptions to become active, so changes made before then aren't missed. After that, syncs read only the journal.
-- HubSpot keeps journal changes for three days. If a stream hasn't synced for longer, the tap polls it once and continues from the journal.
+- HubSpot keeps journal changes for three days. If the journal streams haven't synced for longer, the tap polls each of them once and continues from the journal.
 - Deletes are not emitted, as with polling, except deleted tickets, which are emitted with `archived: true`.
 - Subscriptions are shared by every connection that uses the same app on the same portal. Removing a stream from journal mode (or deselecting it, or turning journal mode off) deletes its subscriptions for the other connections too. They recreate them on their next sync and poll the stream once; association-only changes made in between are not recovered.
-- The tap polls a stream for that sync, with a warning, when `client_id` or `client_secret` is missing, API key auth is used, the token request fails, or it can't read or write the stream's subscription.
+- The tap polls a stream for that sync, with a warning, when `client_id` or `client_secret` is missing, API key auth is used, the token request fails, it can't read or write the stream's subscription, or the subscription doesn't become active within three minutes.
 
 Journal reads use the generally available `2026-09` Webhooks Journal API; subscription calls use `2027-03-beta`, which is needed for subscription status and the sensitive property opt-in.
 
