@@ -26,25 +26,32 @@ LOGGER = singer.get_logger()
 
 BASE_URL = "https://api.hubapi.com"
 JOURNAL_API_VERSION = "2026-09"
-# Only the beta reports a subscription's status and accepts the sensitive
-# property opt-in. A failing subscription call only makes that stream poll.
+# Of the subscription API versions, only this beta was observed to report a
+# subscription's status and accept the sensitive property opt-in. A failing
+# subscription call only makes that stream poll.
 SUBSCRIPTIONS_API_VERSION = "2027-03-beta"
 JOURNAL_URL = "{}/webhooks-journal/journal/{}".format(BASE_URL, JOURNAL_API_VERSION)
 SUBSCRIPTIONS_URL = "{}/webhooks-journal/subscriptions/{}".format(BASE_URL, SUBSCRIPTIONS_API_VERSION)
 TOKEN_URL = BASE_URL + "/oauth/2026-03/token"
-SCOPES = ("developer.webhooks_journal.read developer.webhooks_journal.subscriptions.read "
-          "developer.webhooks_journal.subscriptions.write")
+SCOPES = " ".join(["developer.webhooks_journal.read",
+                   "developer.webhooks_journal.subscriptions.read",
+                   "developer.webhooks_journal.subscriptions.write"])
 
 ENTRIES_PER_CHUNK = 100
 OBJECT_ACTIONS = ["CREATE", "UPDATE", "DELETE", "MERGE", "RESTORE"]
-HYDRATE_ACTIONS = {"CREATE", "UPDATE", "RESTORE", "MERGE"}
+HYDRATE_ACTIONS = frozenset(OBJECT_ACTIONS) - {"DELETE"}
 ASSOCIATION_ACTIONS = ["ASSOCIATION_ADDED", "ASSOCIATION_REMOVED"]
+
 STATE_KEY = "webhooks_journal"
-ASSOCIATION_SUBSCRIPTIONS_KEY = "association_subscriptions"
-# Kept in each stream's bookmarks, so resetting a table also makes it poll again.
-BACKFILLED_KEY = "webhooks_journal_backfilled"
+PORTAL_ID_KEY = "portal_id"
+OFFSET_KEY = "offset"
 CONFIRMED_EMPTY_KEY = "confirmed_empty_at"
+OBJECT_SUBSCRIPTIONS_KEY = "object_subscriptions"
+ASSOCIATION_SUBSCRIPTIONS_KEY = "association_subscriptions"
+SUBSCRIPTION_ID_KEY = "id"
 VERIFIED_AT_KEY = "verified_at"
+# Kept in each stream's bookmarks, so resetting a table also makes it poll again.
+BASELINE_POLLED_KEY = "webhooks_journal_baseline_polled"
 
 JOURNAL_RETENTION = datetime.timedelta(days=3)
 # Allows for clock skew and the time between checking and reading.
@@ -52,31 +59,32 @@ EMPTY_JOURNAL_SAFETY_MARGIN = datetime.timedelta(hours=12)
 # Allows for skew between this machine's clock and HubSpot's change times.
 CLOCK_SKEW_MARGIN = datetime.timedelta(minutes=5)
 
-SUBSCRIPTION_TYPE = "OBJECT"
+OBJECT_SUBSCRIPTION_TYPE = "OBJECT"
 ASSOCIATION_SUBSCRIPTION_TYPE = "ASSOCIATION"
 SUBSCRIPTION_ACTIVE = "ACTIVE"
-# A new or changed subscription drops (not delays) matching events until the
-# server reports it ACTIVE, so the tap waits for that before pinning or polling.
+# Observed on the subscriptions API: events matching a new or changed
+# subscription are dropped, not delayed, until it reads as ACTIVE, so the tap
+# waits for that before pinning or polling.
 SUBSCRIPTION_POLL_INITIAL_SECONDS = 2
 SUBSCRIPTION_POLL_MAX_SECONDS = 10
 SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS = 180
-# Changes can still go unrecorded for a few seconds after a subscription first reads as ACTIVE.
+# Observed on the 2027-03-beta subscriptions API: a subscription can read as
+# ACTIVE a few seconds before it matches every change. 10 seconds covers that gap.
 SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS = 10
-# Servers that don't report a status get a fixed wait after a write instead.
-UNCONFIRMED_SUBSCRIPTION_WAIT_SECONDS = 60
 
 # Journal files are presigned Amazon S3 URLs, virtual-hosted or path style,
 # global or regional.
 JOURNAL_FILE_HOST_PATTERN = re.compile(
     r"(?:[a-z0-9][a-z0-9.-]*\.)?s3(?:\.dualstack)?(?:[.-][a-z]{2}(?:-[a-z]+)+-[0-9]+)?\.amazonaws\.com")
-# Journal files hold a few megabytes of events. The caps only stop a runaway download.
-MAX_JOURNAL_FILE_WIRE_BYTES = 64 * 1024 * 1024
+# Journal files hold a few megabytes of events. The cap, on the bytes read off
+# the connection and on the decoded bytes alike, only stops a runaway download.
 MAX_JOURNAL_FILE_BYTES = 64 * 1024 * 1024
 JOURNAL_FILE_CHUNK_BYTES = 1024 * 1024
 
 # The journal issues offsets as UUIDs.
 OFFSET_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 DIGITS_PATTERN = re.compile(r"[0-9]+")
+OBJECT_TYPE_ID_PATTERN = re.compile(r"[0-9]+-[0-9]+")
 REDACTED = "**********"
 
 
@@ -144,6 +152,11 @@ def is_digits(value):
     return isinstance(value, str) and DIGITS_PATTERN.fullmatch(value) is not None
 
 
+def is_object_type_id(value):
+    """Whether value is an object type id string such as "0-1" or "2-123"."""
+    return isinstance(value, str) and OBJECT_TYPE_ID_PATTERN.fullmatch(value) is not None
+
+
 def is_offset(value):
     return isinstance(value, str) and OFFSET_PATTERN.fullmatch(value) is not None
 
@@ -174,15 +187,12 @@ class ObjectChanges:
     occurred_at = attr.ib(default=attr.Factory(dict), cmp=False, repr=False)
 
 
-_EARLIEST = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-
-
 def parse_occurred_at(value):
     """An occurredAt (ISO 8601, or epoch milliseconds) as a UTC datetime, or None."""
     if isinstance(value, bool) or value in (None, ""):
         return None
     try:
-        if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+        if isinstance(value, (int, float)) or is_digits(value):
             return datetime.datetime.fromtimestamp(int(value) / 1000.0, datetime.timezone.utc)
         return utils.strptime_to_utc(value)
     except (ValueError, OverflowError, TypeError):
@@ -192,14 +202,18 @@ def parse_occurred_at(value):
 def _changed_object(event):
     """(action, object type id, object id) of the record the event changed, or None."""
     action = event.get("action") if isinstance(event, dict) else None
+    if not isinstance(action, str):
+        return None
     if action in OBJECT_ACTIONS:
         type_key, id_key = "objectTypeId", "objectId"
     elif action in ASSOCIATION_ACTIONS:
         # Each direction of an association is its own event, keyed by its from object.
         type_key, id_key = "fromObjectTypeId", "fromObjectId"
+        if not is_object_type_id(event.get("toObjectTypeId")):
+            return None
     else:
         return None
-    if type_key not in event or not is_digits(event.get(id_key)):
+    if not (is_object_type_id(event.get(type_key)) and is_digits(event.get(id_key))):
         return None
     return action, event[type_key], str(event[id_key])
 
@@ -211,30 +225,30 @@ def _emits_association(associated_object_type_ids, object_type_id, to_object_typ
     return emitted is None or to_object_type_id in emitted
 
 
-def collapse_events(events, object_type_ids, portal_id, associated_object_type_ids=None):
+def _new_counts():
+    return {"hydrate": 0, "delete": 0, "association": 0, "other_object_type": 0, "other_portal": 0,
+            "unrecognized": 0}
+
+
+def _compact_events(events, object_type_ids, portal_id, associated_object_type_ids, counts):
     """
-    Reduce journal events to one change per (objectTypeId, objectId): the action
-    that occurred last wins. An association change re-reads the from record when
-    its stream emits associations of the to type ({object_type_id: types, or None
-    for any}), unless the record was deleted. Returns ({object_type_id: ObjectChanges},
-    {object_type_id: newest occurredAt}, {bucket: count}) so the caller can log
-    every event it did not act on.
+    Keep only what collapsing needs from each event, so a chunk's files aren't all
+    held as parsed JSON. Returns [(occurredAt or None, action, object type id, object id)]
+    for the events to act on, and counts every event into a bucket of `counts`.
     """
-    associated_object_type_ids = associated_object_type_ids or {}
-    counts = {"hydrate": 0, "delete": 0, "association": 0, "other_object_type": 0, "other_portal": 0,
-              "unrecognized": 0}
-    timed = []
+    compacted = []
     for event in events:
         changed = _changed_object(event)
         if changed is None:
             counts["unrecognized"] += 1
             continue
         action, object_type_id, object_id = changed
-        if str(event.get("portalId")) != str(portal_id):
+        event_portal_id = event.get("portalId")
+        if not is_digits(event_portal_id) or str(event_portal_id) != str(portal_id):
             counts["other_portal"] += 1
             continue
         if action in ASSOCIATION_ACTIONS:
-            routed = _emits_association(associated_object_type_ids, object_type_id, event.get("toObjectTypeId"))
+            routed = _emits_association(associated_object_type_ids, object_type_id, event["toObjectTypeId"])
         else:
             routed = object_type_id in object_type_ids
         if not routed:
@@ -244,15 +258,30 @@ def collapse_events(events, object_type_ids, portal_id, associated_object_type_i
             counts["association"] += 1
         else:
             counts["hydrate" if action in HYDRATE_ACTIONS else "delete"] += 1
-        timed.append((parse_occurred_at(event.get("occurredAt")) or _EARLIEST, action, object_type_id, object_id))
+        compacted.append((parse_occurred_at(event.get("occurredAt")), action, object_type_id, object_id))
+    return compacted
 
+
+def _occurred_order(change):
+    # An event without a usable occurredAt can't be placed, so it sorts after
+    # every timed one: a change it reports then isn't hidden by an older timed
+    # change to the same record, such as a DELETE before an untimed RESTORE.
+    occurred_at = change[0]
+    return (0, occurred_at) if occurred_at is not None else (1,)
+
+
+def _collapse(compacted):
+    """
+    The last change of each (objectTypeId, objectId) from _compact_events output.
+    Returns ({object_type_id: ObjectChanges}, {object_type_id: newest occurredAt}).
+    """
     # Events within a chunk are not in occurredAt order. The sort is stable, so
     # events that occurred at the same time keep their order in the files.
-    timed.sort(key=lambda item: item[0])
+    compacted.sort(key=_occurred_order)
     last_change = {}
     latest = {}
-    for occurred_at, action, object_type_id, object_id in timed:
-        if occurred_at is not _EARLIEST:
+    for occurred_at, action, object_type_id, object_id in compacted:
+        if occurred_at is not None:
             latest[object_type_id] = occurred_at
         key = (object_type_id, object_id)
         # Deleting a record removes its associations, which doesn't bring it back.
@@ -260,7 +289,7 @@ def collapse_events(events, object_type_ids, portal_id, associated_object_type_i
             continue
         # Re-inserting keeps the dict ordered by each object's most recent event.
         last_change.pop(key, None)
-        last_change[key] = (action, None if occurred_at is _EARLIEST else occurred_at)
+        last_change[key] = (action, occurred_at)
 
     changes = {}
     for (object_type_id, object_id), (action, occurred_at) in last_change.items():
@@ -270,6 +299,21 @@ def collapse_events(events, object_type_ids, portal_id, associated_object_type_i
         else:
             object_changes.upserted_ids.append(object_id)
         object_changes.occurred_at[object_id] = occurred_at
+    return changes, latest
+
+
+def collapse_events(events, object_type_ids, portal_id, associated_object_type_ids=None):
+    """
+    Reduce journal events to one change per (objectTypeId, objectId): the action
+    that occurred last wins. An association change re-reads the from record when
+    its stream emits associations of the to type ({object_type_id: types, or None
+    for any}), unless the record was deleted. Returns ({object_type_id: ObjectChanges},
+    {object_type_id: newest occurredAt}, {bucket: count}) so the caller can log
+    every event it did not act on.
+    """
+    counts = _new_counts()
+    compacted = _compact_events(events, object_type_ids, portal_id, associated_object_type_ids or {}, counts)
+    changes, latest = _collapse(compacted)
     return changes, latest, counts
 
 
@@ -278,6 +322,13 @@ _retry = backoff.on_exception(backoff.constant,
                               max_tries=5,
                               jitter=None,
                               interval=10)
+
+
+def _json_body(response):
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        return None
 
 
 class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
@@ -312,6 +363,12 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             error = RetryableJournalError(self.redact("{} failed: {}".format(description, exc)))
         raise error
 
+    def _raise_for_redirect(self, response, description):
+        # Redirects are never followed: one could send the token or the download elsewhere.
+        if 300 <= response.status_code < 400:
+            raise WebhooksJournalError(self.redact("{} was redirected (HTTP {})".format(
+                description, response.status_code)))
+
     def _raise_for_retryable(self, response, description):
         if response.status_code == 429 or response.status_code >= 500:
             raise RetryableJournalError(self.redact("{} returned HTTP {}".format(
@@ -322,10 +379,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             description, response.status_code, response.text)))
 
     def _body(self, response, description):
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
+        body = _json_body(response)
         if not isinstance(body, dict):
             raise WebhooksJournalError(self.redact("{} returned a body that is not a JSON object".format(
                 description)))
@@ -339,12 +393,12 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             "client_id": self.client_id,
             "client_secret": self.client_secret,
             "scope": SCOPES,
-        }, timeout=self.timeout)
+        }, timeout=self.timeout, allow_redirects=False)
         self._raise_for_retryable(response, description)
         return response
 
     def _token(self):
-        if self._access_token and datetime.datetime.utcnow() < self._token_expires:
+        if self._access_token and utils.now() < self._token_expires:
             return self._access_token
         failure = None
         response = None
@@ -356,10 +410,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             failure = "HTTP {} {}".format(response.status_code, response.text)
         body = None
         if failure is None:
-            try:
-                body = response.json()
-            except ValueError:
-                body = None
+            body = _json_body(response)
             if not (isinstance(body, dict) and isinstance(body.get("access_token"), str)
                     and body["access_token"]
                     and isinstance(body.get("expires_in"), (int, float))
@@ -369,8 +420,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             raise JournalUnavailableException(self.redact(
                 "Could not get a Webhooks Journal client credentials token: {}".format(failure)))
         self._access_token = body["access_token"]
-        self._token_expires = (datetime.datetime.utcnow() +
-                               datetime.timedelta(seconds=body["expires_in"] - 60))
+        self._token_expires = utils.now() + datetime.timedelta(seconds=body["expires_in"] - 60)
         return self._access_token
 
     def check_available(self):
@@ -380,7 +430,8 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         description = "{} {}".format(method, url)
         headers = {"Authorization": "Bearer {}".format(self._token())}
         response = self._call(description, self.session.request, method, url, headers=headers,
-                              timeout=self.timeout, **kwargs)
+                              timeout=self.timeout, allow_redirects=False, **kwargs)
+        self._raise_for_redirect(response, description)
         self._raise_for_retryable(response, description)
         return response
 
@@ -388,46 +439,9 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
     def _subscription_url(subscription_id):
         return "{}/{}".format(SUBSCRIPTIONS_URL, _path_segment(subscription_id))
 
-    def upsert_subscription(self, object_type_id):
-        """Create or replace this portal's subscription for the object type and return it."""
-        # No property filter means UPDATE events fire for a change to any property.
-        # Without the sensitive flag, an update to only sensitive properties
-        # produces no event, while polling still returns the record. Only the
-        # names of those properties are delivered, never their values.
-        body = {
-            "subscriptionType": SUBSCRIPTION_TYPE,
-            "objectTypeId": object_type_id,
-            "portalId": self.portal_id,
-            "actions": OBJECT_ACTIONS,
-            "includeSensitivePropertiesChanged": True,
-        }
-        return self._upsert(body, "Creating the {} subscription".format(object_type_id))
-
-    def upsert_association_subscription(self, object_type_id, associated_object_type_ids):
-        """
-        Create or replace this portal's association subscription for the object type,
-        for the given associated types or, when None, every type, and return it.
-        """
-        body = {
-            "subscriptionType": ASSOCIATION_SUBSCRIPTION_TYPE,
-            "objectTypeId": object_type_id,
-            "portalId": self.portal_id,
-            "actions": ASSOCIATION_ACTIONS,
-        }
-        description = "Creating the {} association subscription".format(object_type_id)
-        if associated_object_type_ids is None:
-            return self._upsert(body, description)
-        try:
-            return self._upsert(dict(body, associatedObjectTypeIds=list(associated_object_type_ids)), description)
-        except MissingScopeError as exc:
-            # Polling can't read associations of a type the app can't read either.
-            # Leaving the field out matches every type, and replaces an earlier list.
-            LOGGER.info("Webhooks Journal: subscribing to %s association changes of every type: %s",
-                        object_type_id, exc)
-        return self._upsert(body, description)
-
     @_retry
-    def _upsert(self, body, description):
+    def upsert(self, body, description):
+        """Create or replace the subscription the body describes and return it as written."""
         response = self._send("POST", SUBSCRIPTIONS_URL, json=body)
         if response.status_code == 400 and _is_missing_scope(response):
             raise MissingScopeError(self.redact("{} failed: HTTP 400 {}".format(description, response.text)))
@@ -504,8 +518,8 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
 
     def _check_nothing_after(self, offset):
         """
-        Batch next answers an aged-out offset with the same empty page as being
-        caught up, so ask the single next endpoint, which tells them apart.
+        Batch next was observed to answer an aged-out offset with the same empty
+        page as being caught up, so ask the single next endpoint, which tells them apart.
         """
         description = "Reading the journal entry after the stored offset"
         url = "{}/offset/{}/next".format(JOURNAL_URL, _path_segment(offset))
@@ -534,9 +548,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
             response.close()
 
     def _read_journal_file(self, response, description):
-        if 300 <= response.status_code < 400:
-            raise WebhooksJournalError(self.redact("{} was redirected (HTTP {})".format(
-                description, response.status_code)))
+        self._raise_for_redirect(response, description)
         self._raise_for_retryable(response, description)
         # The body of a failed download can echo the signature, so it is left out.
         if response.status_code != 200:
@@ -545,20 +557,21 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
         too_large = WebhooksJournalError(self.redact("{} is larger than {} bytes".format(
             description, MAX_JOURNAL_FILE_BYTES)))
         length = response.headers.get("Content-Length")
-        if is_digits(length) and int(length) > MAX_JOURNAL_FILE_WIRE_BYTES:
+        if is_digits(length) and int(length) > MAX_JOURNAL_FILE_BYTES:
             raise too_large
         content = bytearray()
         chunks = response.iter_content(chunk_size=JOURNAL_FILE_CHUNK_BYTES)
         while True:
+            # next(chunks, None) through _call, so a connection error mid-file is redacted too.
             chunk = self._call(description, next, chunks, None)
             if chunk is None:
                 break
             content.extend(chunk)
-            if len(content) > MAX_JOURNAL_FILE_BYTES or _wire_bytes(response) > MAX_JOURNAL_FILE_WIRE_BYTES:
+            if len(content) > MAX_JOURNAL_FILE_BYTES or _wire_bytes(response) > MAX_JOURNAL_FILE_BYTES:
                 raise too_large
         try:
             body = json.loads(bytes(content))
-        except ValueError:
+        except (ValueError, RecursionError):
             body = None
         if not isinstance(body, dict):
             raise WebhooksJournalError(self.redact("{} is not a JSON object".format(description)))
@@ -566,10 +579,7 @@ class WebhooksJournalClient:  # pylint: disable=too-many-instance-attributes
 
 
 def _is_missing_scope(response):
-    try:
-        body = response.json()
-    except ValueError:
-        return False
+    body = _json_body(response)
     return isinstance(body, dict) and str(body.get("subCategory", "")).endswith("MISSING_SCOPE")
 
 
@@ -587,9 +597,9 @@ class JournalStream:
     # (STATE) -> STATE: the stream's normal polling sync. Raises
     # StreamUnavailableException when the stream can't be read (for example HTTP 403).
     poll = attr.ib()
-    # (STATE, ObjectChanges, bookmark_ceiling) -> STATE: turns changes into records. The
-    # ceiling is the newest occurredAt among the consumed events of the stream's object type.
-    # Hydrates the changed ids and emits them today; may raise StreamUnavailableException.
+    # (STATE, ObjectChanges, bookmark_ceiling) -> STATE: reads the changed ids and
+    # emits them; may raise StreamUnavailableException. The ceiling is the newest
+    # occurredAt among the consumed events of the stream's object type.
     emit = attr.ib()
     # The keys polling reads the stream's bookmark from, in the order it tries them.
     bookmark_keys = attr.ib(default=())
@@ -602,37 +612,58 @@ def _has_associations(stream):
     return stream.associated_object_type_ids is None or len(stream.associated_object_type_ids) > 0
 
 
-def _journal_state(STATE, portal_id):
+def _journal_state(STATE):
+    return STATE[STATE_KEY]
+
+
+def _validate_journal_state(STATE, portal_id):
+    """
+    Drop journal state that is malformed or belongs to another portal, so later
+    reads can trust it. Returns the journal state, or None when there is none.
+    """
     journal_state = STATE.get(STATE_KEY)
-    if not journal_state or journal_state.get("portal_id") != portal_id:
-        if journal_state:
-            LOGGER.warning("Webhooks Journal state belongs to portal %s, not %s; starting over",
-                           journal_state.get("portal_id"), portal_id)
-        journal_state = {"portal_id": portal_id}
-        STATE[STATE_KEY] = journal_state
-        # A backfill only counts together with the offset pinned before it.
-        _unmark_all(STATE)
-    return journal_state
+    if isinstance(journal_state, dict) and journal_state.get(PORTAL_ID_KEY) == portal_id:
+        for kind in SUBSCRIPTION_KINDS:
+            if not isinstance(journal_state.get(kind.state_key, {}), dict):
+                LOGGER.warning("Webhooks Journal: stored %ss are not a JSON object; treating them as missing",
+                               kind.label)
+                del journal_state[kind.state_key]
+        return journal_state
+    if isinstance(journal_state, dict):
+        # The app's subscriptions on that portal may be in use by another connection.
+        LOGGER.warning("Webhooks Journal state belongs to portal %s, not %s; starting over. Its "
+                       "subscriptions are forgotten, not deleted.", journal_state.get(PORTAL_ID_KEY), portal_id)
+    elif journal_state is not None:
+        LOGGER.warning("Webhooks Journal state is not a JSON object; starting over")
+    STATE.pop(STATE_KEY, None)
+    # A baseline poll only counts together with the offset pinned before it.
+    _clear_all_baseline_polled(STATE)
+    return None
 
 
-def _is_backfilled(STATE, stream_id):
-    return singer.get_bookmark(STATE, stream_id, BACKFILLED_KEY) is True
+def _start_journal_state(STATE, portal_id):
+    if _validate_journal_state(STATE, portal_id) is None:
+        STATE[STATE_KEY] = {PORTAL_ID_KEY: portal_id}
 
 
-def _mark(STATE, stream_id):
-    singer.write_bookmark(STATE, stream_id, BACKFILLED_KEY, True)
+def _is_baseline_polled(STATE, stream_id):
+    return singer.get_bookmark(STATE, stream_id, BASELINE_POLLED_KEY) is True
 
 
-def _unmark(STATE, stream_id):
+def _mark_baseline_polled(STATE, stream_id):
+    singer.write_bookmark(STATE, stream_id, BASELINE_POLLED_KEY, True)
+
+
+def _clear_baseline_polled(STATE, stream_id):
     bookmark = STATE.get("bookmarks", {}).get(stream_id)
     if isinstance(bookmark, dict):
-        bookmark.pop(BACKFILLED_KEY, None)
+        bookmark.pop(BASELINE_POLLED_KEY, None)
 
 
-def _unmark_all(STATE, keep=()):
+def _clear_all_baseline_polled(STATE, keep=()):
     for stream_id, bookmark in STATE.get("bookmarks", {}).items():
         if stream_id not in keep and isinstance(bookmark, dict):
-            bookmark.pop(BACKFILLED_KEY, None)
+            bookmark.pop(BASELINE_POLLED_KEY, None)
 
 
 def _parse_time(value):
@@ -644,8 +675,8 @@ def _parse_time(value):
 
 def _rewind(STATE, stream, verified_at):
     """
-    Move the stream's bookmark back to before its subscription was last known to
-    be right, so the poll that follows covers every change it may have dropped.
+    Move the stream's bookmark back to before its subscription was last verified,
+    so the poll that follows covers every change it may have dropped.
     """
     bookmark = STATE.get("bookmarks", {}).get(stream.tap_stream_id)
     if not isinstance(bookmark, dict):
@@ -657,8 +688,8 @@ def _rewind(STATE, stream, verified_at):
         if target is None:
             del bookmark[key]
             continue
-        current = _parse_time(bookmark[key])
-        if current is None or current > target:
+        bookmarked = _parse_time(bookmark[key])
+        if bookmarked is None or bookmarked > target:
             bookmark[key] = utils.strftime(target)
     LOGGER.info("Webhooks Journal: polling %s again from %s", stream.tap_stream_id,
                 utils.strftime(target) if target else "the start date")
@@ -674,184 +705,292 @@ def _poll(STATE, stream):
         return STATE, False
 
 
-def _subscriptions(STATE, client, kind):
-    # Only the id and when it was last seen right are stored: the server is the
-    # source of truth for the settings.
-    return _journal_state(STATE, client.portal_id).setdefault(kind.state_key, {})
-
-
 def has_subscriptions(STATE):
     journal_state = STATE.get(STATE_KEY)
     return isinstance(journal_state, dict) and any(
         journal_state.get(kind.state_key) for kind in SUBSCRIPTION_KINDS)
 
 
+def _subscriptions(STATE, kind):
+    # Only the id and when it was last verified are stored: the server is the
+    # source of truth for the settings.
+    return _journal_state(STATE).setdefault(kind.state_key, {})
+
+
+def _stored_entry(subscription_id, verified_at):
+    return {SUBSCRIPTION_ID_KEY: subscription_id, VERIFIED_AT_KEY: utils.strftime(verified_at)}
+
+
 def _stored(subscriptions, object_type_id):
     """
-    (id, verified_at) of the stored subscription. The id is None when it is
-    missing or not an id the server issues, which counts as no subscription.
+    (id, verified_at) of the stored subscription. The id is None when the entry is
+    missing, malformed or not an id the server issues, which counts as no subscription.
     """
     stored = subscriptions.get(object_type_id)
     if not isinstance(stored, dict):
-        stored = {"id": stored}
-    subscription_id = stored.get("id")
+        return None, None
+    subscription_id = stored.get(SUBSCRIPTION_ID_KEY)
     return (subscription_id if is_digits(subscription_id) else None,
             _parse_time(stored.get(VERIFIED_AT_KEY)))
 
 
-def _status(subscription):
-    # Servers that predate the status field only return subscriptions in use.
-    return subscription.get("status") or SUBSCRIPTION_ACTIVE
+def _is_active(subscription):
+    # A subscription without a status is not known to be in use, so it is waited for.
+    return subscription.get("status") == SUBSCRIPTION_ACTIVE
 
 
-def _drifted(subscription, portal_id, stream):
-    return (subscription.get("subscriptionType") != SUBSCRIPTION_TYPE
-            or subscription.get("objectTypeId") != stream.object_type_id
-            or str(subscription.get("portalId")) != str(portal_id)
-            or set(subscription.get("actions") or []) != set(OBJECT_ACTIONS)
-            or bool(subscription.get("properties"))
-            or bool(subscription.get("objectIds"))
-            or bool(subscription.get("actionOverrides"))
-            or subscription.get("includeSensitivePropertiesChanged") is not True)
+def _string_set(value):
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return set(value)
+    return None
 
 
-def _association_drifted(subscription, portal_id, stream):
-    wanted = stream.associated_object_type_ids
-    # The server stores an empty list as no list. No list matches every type, which
-    # covers any list the stream wants: the events of other types are not routed.
-    current = subscription.get("associatedObjectTypeIds") or []
-    return (subscription.get("subscriptionType") != ASSOCIATION_SUBSCRIPTION_TYPE
-            or subscription.get("objectTypeId") != stream.object_type_id
-            or str(subscription.get("portalId")) != str(portal_id)
-            or set(subscription.get("actions") or []) != set(ASSOCIATION_ACTIONS)
-            or bool(subscription.get("objectIds"))
-            or bool(subscription.get("actionOverrides"))
-            or (bool(current) and (wanted is None or set(current) != set(wanted))))
+class _SubscriptionKind:
+    """
+    One kind of subscription a journal stream keeps: what the tap writes for a
+    stream (body), and whether a subscription read from the server still is that.
+    """
+    state_key = None
+    label = None
+    subscription_type = None
+    actions = ()
+    # Settings that narrow which changes match; the tap never sets them.
+    filter_fields = ("objectIds", "actionOverrides")
+    # Whether deleting it stops the stream's changes reaching the journal, so the
+    # stream needs a new baseline poll before it can read them from there again.
+    clears_baseline_on_delete = False
+
+    def wanted(self, stream):  # pylint: disable=unused-argument
+        return True
+
+    def _identity(self, object_type_id, portal_id):
+        return {"subscriptionType": self.subscription_type, "objectTypeId": object_type_id,
+                "portalId": portal_id}
+
+    def body(self, stream, portal_id):
+        return dict(self._identity(stream.object_type_id, portal_id), actions=list(self.actions))
+
+    def _field_matches(self, field, wanted, server_value):
+        if field == "portalId":
+            return is_digits(server_value) and str(server_value) == str(wanted)
+        if field == "actions":
+            return _string_set(server_value) == set(wanted)
+        return isinstance(server_value, type(wanted)) and server_value == wanted
+
+    def _matches(self, wanted_fields, server_subscription):
+        return all(self._field_matches(field, wanted, server_subscription.get(field))
+                   for field, wanted in wanted_fields.items())
+
+    def is_for(self, server_subscription, object_type_id, portal_id):
+        """Whether the server's subscription is this kind, for the object type on the portal."""
+        return self._matches(self._identity(object_type_id, portal_id), server_subscription)
+
+    def drifted(self, server_subscription, stream, portal_id):
+        """Whether the server's subscription is not what body() would write for the stream."""
+        return (not self._matches(self.body(stream, portal_id), server_subscription)
+                or any(server_subscription.get(field) for field in self.filter_fields))
+
+    def description(self, stream):
+        return "Writing the {} {}".format(stream.object_type_id, self.label)
+
+    def write(self, client, stream):
+        return client.upsert(self.body(stream, client.portal_id), self.description(stream))
+
+
+class _ObjectSubscriptions(_SubscriptionKind):
+    state_key = OBJECT_SUBSCRIPTIONS_KEY
+    label = "object subscription"
+    subscription_type = OBJECT_SUBSCRIPTION_TYPE
+    actions = OBJECT_ACTIONS
+    filter_fields = ("properties",) + _SubscriptionKind.filter_fields
+    clears_baseline_on_delete = True
+
+    def body(self, stream, portal_id):
+        # No property filter means UPDATE events fire for a change to any property.
+        # Without the sensitive flag, an update to only sensitive properties
+        # produces no event, while polling still returns the record. Only the
+        # names of those properties are delivered, never their values.
+        return dict(super().body(stream, portal_id), includeSensitivePropertiesChanged=True)
+
+
+class _AssociationSubscriptions(_SubscriptionKind):
+    """
+    An association change alone doesn't always change the record's last modified
+    time, so polling can miss it, and it is not an OBJECT event.
+    """
+    state_key = ASSOCIATION_SUBSCRIPTIONS_KEY
+    label = "association subscription"
+    subscription_type = ASSOCIATION_SUBSCRIPTION_TYPE
+    actions = ASSOCIATION_ACTIONS
+
+    def wanted(self, stream):
+        return _has_associations(stream)
+
+    def body(self, stream, portal_id):
+        """Leaves the associated types out when the stream wants every type."""
+        body = super().body(stream, portal_id)
+        if stream.associated_object_type_ids is not None:
+            body["associatedObjectTypeIds"] = list(stream.associated_object_type_ids)
+        return body
+
+    def _field_matches(self, field, wanted, server_value):
+        if field == "associatedObjectTypeIds":
+            # The server stores an empty list as no list. No list matches every type, which
+            # covers any list the stream wants: the events of other types are not routed.
+            return not server_value or _string_set(server_value) == set(wanted)
+        return super()._field_matches(field, wanted, server_value)
+
+    def drifted(self, server_subscription, stream, portal_id):
+        # A stream that wants every type needs a subscription without a list.
+        return (super().drifted(server_subscription, stream, portal_id)
+                or (stream.associated_object_type_ids is None
+                    and bool(server_subscription.get("associatedObjectTypeIds"))))
+
+    def write(self, client, stream):
+        body = self.body(stream, client.portal_id)
+        if "associatedObjectTypeIds" not in body:
+            return client.upsert(body, self.description(stream))
+        try:
+            return client.upsert(body, self.description(stream))
+        except MissingScopeError as exc:
+            # Polling can't read associations of a type the app can't read either.
+            # Leaving the field out matches every type, and replaces an earlier list.
+            LOGGER.info("Webhooks Journal: subscribing to %s association changes of every type: %s",
+                        stream.object_type_id, exc)
+        every_type = {field: value for field, value in body.items() if field != "associatedObjectTypeIds"}
+        return client.upsert(every_type, self.description(stream))
+
+
+OBJECT_SUBSCRIPTIONS = _ObjectSubscriptions()
+ASSOCIATION_SUBSCRIPTIONS = _AssociationSubscriptions()
+SUBSCRIPTION_KINDS = (OBJECT_SUBSCRIPTIONS, ASSOCIATION_SUBSCRIPTIONS)
 
 
 @attr.s(frozen=True)
-class _SubscriptionKind:
-    state_key = attr.ib()
-    label = attr.ib()
-    # (stream) -> whether the stream needs a subscription of this kind
-    wanted = attr.ib()
-    # (subscription, portal_id, stream) -> whether it is not what the stream needs
-    drifted = attr.ib()
-    # (client, stream) -> the subscription as written
-    upsert = attr.ib()
-
-
-OBJECT_SUBSCRIPTIONS = _SubscriptionKind(
-    "subscriptions", "subscription", lambda stream: True, _drifted,
-    lambda client, stream: client.upsert_subscription(stream.object_type_id))
-# An association change alone doesn't always change the record's last modified
-# time, so polling can miss it, and it is not an OBJECT event.
-ASSOCIATION_SUBSCRIPTIONS = _SubscriptionKind(
-    ASSOCIATION_SUBSCRIPTIONS_KEY, "association subscription", _has_associations, _association_drifted,
-    lambda client, stream: client.upsert_association_subscription(
-        stream.object_type_id, stream.associated_object_type_ids))
-SUBSCRIPTION_KINDS = (OBJECT_SUBSCRIPTIONS, ASSOCIATION_SUBSCRIPTIONS)
+class _SubscriptionSetUp:
+    subscription_id = attr.ib()
+    # Whether it read as ACTIVE, either when read back or straight from the write.
+    active = attr.ib()
+    written = attr.ib()
 
 
 def _set_up_subscription(STATE, client, stream, kind):
     """
-    Returns (subscription id, status, whether it was written), where a None
-    status means the server didn't say whether a write is in use yet. Writes
-    only when the stored subscription is missing, deleted or not what the tap
-    needs, because every write drops events until the server applies it.
+    Read back the stored subscription and write it only when it is missing, deleted
+    or not what the tap needs, because every write drops events until the server
+    applies it. Returns a _SubscriptionSetUp.
     """
-    subscriptions = _subscriptions(STATE, client, kind)
+    subscriptions = _subscriptions(STATE, kind)
     object_type_id = stream.object_type_id
     subscription_id, verified_at = _stored(subscriptions, object_type_id)
     if subscription_id is not None:
         checked_at = utils.now()
-        current = client.get_subscription(subscription_id)
-        if (current is not None and not current.get("deletedAt")
-                and not kind.drifted(current, client.portal_id, stream)):
-            status = _status(current)
-            if status == SUBSCRIPTION_ACTIVE:
-                subscriptions[object_type_id] = {"id": subscription_id,
-                                                 VERIFIED_AT_KEY: utils.strftime(checked_at)}
-            return subscription_id, status, False
+        server_subscription = client.get_subscription(subscription_id)
+        if (server_subscription is not None and not server_subscription.get("deletedAt")
+                and not kind.drifted(server_subscription, stream, client.portal_id)):
+            active = _is_active(server_subscription)
+            if active:
+                subscriptions[object_type_id] = _stored_entry(subscription_id, checked_at)
+            return _SubscriptionSetUp(subscription_id, active, written=False)
         LOGGER.info("Webhooks Journal: %s %s for %s is missing or changed; "
                     "writing it again", kind.label, subscription_id, object_type_id)
         # The bookmark may already be past changes the subscription didn't match.
         _rewind(STATE, stream, verified_at)
     written_at = utils.now()
-    written = kind.upsert(client, stream)
-    subscriptions[object_type_id] = {"id": written["id"], VERIFIED_AT_KEY: utils.strftime(written_at)}
-    return written["id"], written.get("status"), True
+    written = kind.write(client, stream)
+    subscriptions[object_type_id] = _stored_entry(written["id"], written_at)
+    return _SubscriptionSetUp(written["id"], _is_active(written), written=True)
+
+
+def _forget_or_delete(client, kind, object_type_id, stored):
+    """
+    Delete an unused stored subscription when the server still has it as this
+    tap wrote it. Returns whether to forget it: False only when a request failed,
+    so it is tried again next run.
+    """
+    subscription_id, _ = _stored({object_type_id: stored}, object_type_id)
+    if subscription_id is None:
+        return True
+    try:
+        server_subscription = client.get_subscription(subscription_id)
+        if server_subscription is None or server_subscription.get("deletedAt"):
+            LOGGER.info("Webhooks Journal: %s %s for %s, which this sync no longer uses, is already gone",
+                        kind.label, subscription_id, object_type_id)
+            return True
+        if not kind.is_for(server_subscription, object_type_id, client.portal_id):
+            LOGGER.warning("Webhooks Journal: %s %s is no longer this portal's %s subscription for %s; "
+                           "forgetting it without deleting it", kind.label, subscription_id,
+                           kind.subscription_type, object_type_id)
+            return True
+        client.delete_subscription(subscription_id)
+    except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
+        LOGGER.warning("Webhooks Journal: could not delete %s %s for %s, which "
+                       "this sync no longer uses; trying again next run: %s",
+                       kind.label, subscription_id, object_type_id, client.redact(exc))
+        return False
+    LOGGER.info("Webhooks Journal: deleted %s %s for %s, which this sync "
+                "no longer uses", kind.label, subscription_id, object_type_id)
+    return True
 
 
 def delete_unused_subscriptions(STATE, client, streams, stream_ids_by_type):
     """
-    Delete the stored subscriptions that the journal streams of this run don't
-    use, so the app stops recording those changes. One that can't be deleted
-    stays stored and is tried again next run; this never fails the sync.
+    Delete the stored subscriptions that this run's journal streams don't use, so
+    the app stops recording those changes. Subscriptions stored for another portal
+    are forgotten, never deleted. One that can't be deleted stays stored and is
+    tried again next run; this never fails the sync.
     """
-    journal_state = STATE.get(STATE_KEY)
-    if not isinstance(journal_state, dict):
+    had_journal_state = STATE_KEY in STATE
+    journal_state = _validate_journal_state(STATE, client.portal_id)
+    if journal_state is None:
+        if had_journal_state:
+            singer.write_state(STATE)
         return STATE
-    deleted_any = False
+    changed = False
     for kind in SUBSCRIPTION_KINDS:
-        subscriptions = journal_state.get(kind.state_key)
-        if not isinstance(subscriptions, dict):
-            continue
-        if journal_state.get("portal_id") != client.portal_id:
-            # None of another portal's subscriptions are read from this run.
-            in_use = set()
-        else:
-            in_use = {stream.object_type_id for stream in streams if kind.wanted(stream)}
-        unused = [key for key in subscriptions if key not in in_use]
-        deleted_any = deleted_any or bool(unused)
-        for object_type_id in unused:
+        subscriptions = journal_state.get(kind.state_key, {})
+        in_use = {stream.object_type_id for stream in streams if kind.wanted(stream)}
+        for object_type_id in [key for key in subscriptions if key not in in_use]:
+            changed = True
             stream_id = stream_ids_by_type.get(object_type_id)
-            if stream_id and kind is OBJECT_SUBSCRIPTIONS:
-                # Its changes are no longer read, so it polls again before it can rejoin.
-                _unmark(STATE, stream_id)
-            subscription_id, _ = _stored(subscriptions, object_type_id)
-            if subscription_id is not None:
-                try:
-                    client.delete_subscription(subscription_id)
-                except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
-                    LOGGER.warning("Webhooks Journal: could not delete %s %s for %s, which "
-                                   "this sync no longer uses; trying again next run: %s",
-                                   kind.label, subscription_id, object_type_id, client.redact(exc))
-                    continue
-                LOGGER.info("Webhooks Journal: deleted %s %s for %s, which this sync "
-                            "no longer uses", kind.label, subscription_id, object_type_id)
-            del subscriptions[object_type_id]
-    if deleted_any:
+            if stream_id and kind.clears_baseline_on_delete:
+                # Its changes are no longer read, so it needs a baseline poll before it can rejoin.
+                _clear_baseline_polled(STATE, stream_id)
+            if _forget_or_delete(client, kind, object_type_id, subscriptions[object_type_id]):
+                del subscriptions[object_type_id]
+    if changed:
         singer.write_state(STATE)
     return STATE
 
 
 def _await_active(client, waiting):
     """
-    Poll the subscriptions in `waiting` ({key: (stream, subscription id)})
-    together against one deadline. Returns the streams that didn't become ACTIVE.
+    Wait for subscriptions that aren't ACTIVE yet, all against one deadline,
+    because their events are dropped until they are. `waiting` is
+    {key: (stream, subscription id)}. Returns (the streams that didn't become
+    ACTIVE, the ids of the streams with one that did).
     """
     if not waiting:
-        return []
+        return [], set()
     waiting = dict(waiting)
     not_active = []
+    activated = set()
     deadline = time.monotonic() + SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS
     interval = SUBSCRIPTION_POLL_INITIAL_SECONDS
-    any_active = False
     while waiting:
         time.sleep(max(min(interval, deadline - time.monotonic()), 0))
         interval = min(interval * 2, SUBSCRIPTION_POLL_MAX_SECONDS)
         for key, (stream, subscription_id) in list(waiting.items()):
             try:
-                current = client.get_subscription(subscription_id)
+                server_subscription = client.get_subscription(subscription_id)
             except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
                 LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id,
                                client.redact(exc))
                 not_active.append(stream)
                 del waiting[key]
                 continue
-            if current is not None and _status(current) == SUBSCRIPTION_ACTIVE:
-                any_active = True
+            if server_subscription is not None and _is_active(server_subscription):
+                activated.add(stream.tap_stream_id)
                 del waiting[key]
         if waiting and time.monotonic() >= deadline:
             for stream, subscription_id in waiting.values():
@@ -860,19 +999,17 @@ def _await_active(client, waiting):
                                SUBSCRIPTION_ACTIVATION_TIMEOUT_SECONDS)
                 not_active.append(stream)
             break
-    if any_active:
-        time.sleep(SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS)
-    return not_active
+    return not_active, activated
 
 
 def _pin_latest_offset(STATE, client):
-    # Pinned before the backfill polls so that every change made while they run
+    # Pinned before the baseline polls so that every change made while they run
     # is also in the journal from here on. Overlap only re-emits records.
     pinned_at = utils.now()
     offset = client.latest_offset()
-    journal_state = _journal_state(STATE, client.portal_id)
+    journal_state = _journal_state(STATE)
     # A stored None means the journal was empty when pinned: read from the earliest entry.
-    journal_state["offset"] = offset
+    journal_state[OFFSET_KEY] = offset
     if offset is None:
         journal_state[CONFIRMED_EMPTY_KEY] = utils.strftime(pinned_at)
     else:
@@ -882,28 +1019,29 @@ def _pin_latest_offset(STATE, client):
     return STATE
 
 
-def _backfill(STATE, streams):
+def _baseline_poll(STATE, streams):
     """
-    Poll each stream that hasn't been since the offset was pinned. Returns
-    (STATE, the streams whose changes can be read from the journal).
+    Poll each stream that hasn't been polled since the offset was pinned, so the
+    journal only has to cover changes after that. Returns (STATE, the streams
+    whose changes can be read from the journal).
     """
     ready = []
     for stream in streams:
-        if not _is_backfilled(STATE, stream.tap_stream_id):
-            LOGGER.info("Webhooks Journal: polling %s once before reading its changes from the journal",
+        if not _is_baseline_polled(STATE, stream.tap_stream_id):
+            LOGGER.info("Webhooks Journal: baseline poll of %s before reading its changes from the journal",
                         stream.tap_stream_id)
             STATE, polled = _poll(STATE, stream)
             if not polled:
                 continue
-            _mark(STATE, stream.tap_stream_id)
+            _mark_baseline_polled(STATE, stream.tap_stream_id)
             singer.write_state(STATE)
         ready.append(stream)
     return STATE, ready
 
 
 def _read_entries(STATE, client):
-    journal_state = _journal_state(STATE, client.portal_id)
-    offset = journal_state["offset"]
+    journal_state = _journal_state(STATE)
+    offset = journal_state[OFFSET_KEY]
     if offset is not None:
         if not is_offset(offset):
             raise JournalOffsetNotFoundException("The stored journal offset is not one the journal issues")
@@ -932,6 +1070,48 @@ def _journal_events(journal_file):
     return events
 
 
+def _next_offset(client, entries, requested, read_offsets):
+    """
+    The offset to store after the chunk. A page that doesn't move past the offsets
+    already read this run would be read forever, so that stops the sync.
+    """
+    offset = entries[-1]["currentOffset"]
+    if not is_offset(offset):
+        raise WebhooksJournalError("The journal returned an offset it does not issue")
+    if offset == requested or offset in read_offsets:
+        raise WebhooksJournalError(client.redact(
+            "The journal returned offset {} again after offset {}, so reading stopped".format(
+                offset, requested)))
+    read_offsets.add(offset)
+    return offset
+
+
+def _compact_file(client, url, object_type_ids, associated, counts):
+    # Returning drops the parsed file before the next one is downloaded.
+    events = _journal_events(client.download_entry(url))
+    return _compact_events(events, object_type_ids, client.portal_id, associated, counts)
+
+
+def _read_chunk(client, entries, streams_by_type):
+    """
+    Download and collapse the chunk's files one at a time. Returns
+    ({object_type_id: ObjectChanges}, {object_type_id: newest occurredAt}).
+    """
+    associated = {object_type_id: stream.associated_object_type_ids
+                  for object_type_id, stream in streams_by_type.items() if _has_associations(stream)}
+    object_type_ids = set(streams_by_type)
+    counts = _new_counts()
+    compacted = []
+    for entry in entries:
+        compacted.extend(_compact_file(client, entry["url"], object_type_ids, associated, counts))
+    LOGGER.info("Webhooks Journal: %d entries, events by outcome %s", len(entries), counts)
+    if counts["other_portal"]:
+        raise WebhooksJournalError(
+            "The journal returned {} events for a portal other than {}, so nothing from these "
+            "entries was emitted".format(counts["other_portal"], client.portal_id))
+    return _collapse(compacted)
+
+
 def _not_read_since(changes, object_type_id, read_started):
     """
     The changes without the ids that a read started after the change occurred
@@ -948,55 +1128,55 @@ def _not_read_since(changes, object_type_id, read_started):
                          {object_id: changes.occurred_at.get(object_id) for object_id in upserted + deleted})
 
 
+def _emit_chunk(STATE, changes, latest, streams_by_type, read_started):
+    """
+    Emit each stream's changes. A stream that can't be read is dropped from
+    `streams_by_type` for the rest of the run. `read_started` is
+    {(object type, bucket, id): when the last read of it started}.
+    """
+    for object_type_id, object_changes in changes.items():
+        stream = streams_by_type[object_type_id]
+        unread = _not_read_since(object_changes, object_type_id, read_started)
+        skipped = (len(object_changes.upserted_ids) + len(object_changes.deleted_ids)
+                   - len(unread.upserted_ids) - len(unread.deleted_ids))
+        if skipped:
+            LOGGER.info("Webhooks Journal: %d %s changes were already read this run after they "
+                        "occurred", skipped, stream.tap_stream_id)
+        if not unread.upserted_ids and not unread.deleted_ids:
+            continue
+        started = utils.now()
+        try:
+            STATE = stream.emit(STATE, unread, latest.get(object_type_id))
+        except StreamUnavailableException as exc:
+            # Polling logs and skips an unreadable stream, so do the same, and
+            # poll it from its bookmark next run instead of losing these changes.
+            LOGGER.error("Webhooks Journal: skipping %s for this run: %s",
+                         stream.tap_stream_id, exc)
+            _clear_baseline_polled(STATE, stream.tap_stream_id)
+            del streams_by_type[object_type_id]
+            continue
+        for bucket, object_ids in (("upserted", unread.upserted_ids), ("deleted", unread.deleted_ids)):
+            for object_id in object_ids:
+                read_started[(object_type_id, bucket, object_id)] = started
+    return STATE
+
+
 def _consume(STATE, client, streams):
     streams_by_type = {stream.object_type_id: stream for stream in streams}
-    # {(object type, bucket, id): when the last read of it started}, for this run only.
     read_started = {}
+    read_offsets = set()
     while streams_by_type:
+        requested = _journal_state(STATE).get(OFFSET_KEY)
         entries = _read_entries(STATE, client)
         if not entries:
             break
-
-        events = []
-        for entry in entries:
-            events.extend(_journal_events(client.download_entry(entry["url"])))
-        associated = {object_type_id: stream.associated_object_type_ids
-                      for object_type_id, stream in streams_by_type.items() if _has_associations(stream)}
-        changes, latest, counts = collapse_events(events, set(streams_by_type), client.portal_id, associated)
-        LOGGER.info("Webhooks Journal: %d entries, events by outcome %s", len(entries), counts)
-        if counts["other_portal"]:
-            raise WebhooksJournalError(
-                "The journal returned {} events for a portal other than {}, so nothing from these "
-                "entries was emitted".format(counts["other_portal"], client.portal_id))
-
-        for object_type_id, object_changes in changes.items():
-            stream = streams_by_type[object_type_id]
-            unread = _not_read_since(object_changes, object_type_id, read_started)
-            skipped = (len(object_changes.upserted_ids) + len(object_changes.deleted_ids)
-                       - len(unread.upserted_ids) - len(unread.deleted_ids))
-            if skipped:
-                LOGGER.info("Webhooks Journal: %d %s changes were already read this run after they "
-                            "occurred", skipped, stream.tap_stream_id)
-            if not unread.upserted_ids and not unread.deleted_ids:
-                continue
-            started = utils.now()
-            try:
-                STATE = stream.emit(STATE, unread, latest.get(object_type_id))
-            except StreamUnavailableException as exc:
-                # Polling logs and skips an unreadable stream, so do the same, and
-                # poll it from its bookmark next run instead of losing these changes.
-                LOGGER.error("Webhooks Journal: skipping %s for this run: %s",
-                             stream.tap_stream_id, exc)
-                _unmark(STATE, stream.tap_stream_id)
-                del streams_by_type[object_type_id]
-                continue
-            for bucket, object_ids in (("upserted", unread.upserted_ids), ("deleted", unread.deleted_ids)):
-                for object_id in object_ids:
-                    read_started[(object_type_id, bucket, object_id)] = started
+        offset = _next_offset(client, entries, requested, read_offsets)
+        changes, latest = _read_chunk(client, entries, streams_by_type)
+        STATE = _emit_chunk(STATE, changes, latest, streams_by_type, read_started)
 
         # Only after the chunk's records are out, so a crash re-reads the chunk.
-        journal_state = _journal_state(STATE, client.portal_id)
-        journal_state["offset"] = entries[-1]["currentOffset"]
+        journal_state = _journal_state(STATE)
+        journal_state[OFFSET_KEY] = offset
         journal_state.pop(CONFIRMED_EMPTY_KEY, None)
         singer.write_state(STATE)
         if len(entries) < ENTRIES_PER_CHUNK:
@@ -1004,8 +1184,8 @@ def _consume(STATE, client, streams):
     return STATE
 
 
-def _all_subscriptions(STATE, client):
-    journal_state = _journal_state(STATE, client.portal_id)
+def _all_subscriptions(STATE):
+    journal_state = _journal_state(STATE)
     return [copy.deepcopy(journal_state.get(kind.state_key)) for kind in SUBSCRIPTION_KINDS]
 
 
@@ -1015,49 +1195,47 @@ def _set_up_subscriptions(STATE, client, streams):
     pinned or polled. Returns (STATE, the streams that can read the journal); the
     rest have been polled instead.
     """
-    active = []
+    ready = []
     waiting = {}
-    unconfirmed_since = None
-    stored = _all_subscriptions(STATE, client)
+    # Streams with a subscription written this run that read ACTIVE straight away.
+    activated = set()
+    stored = _all_subscriptions(STATE)
     for stream in streams:
         try:
-            set_up = [(kind, _set_up_subscription(STATE, client, stream, kind))
-                      for kind in SUBSCRIPTION_KINDS if kind.wanted(stream)]
+            set_ups = [(kind, _set_up_subscription(STATE, client, stream, kind))
+                       for kind in SUBSCRIPTION_KINDS if kind.wanted(stream)]
         except (WebhooksJournalError, requests.exceptions.RequestException) as exc:
             LOGGER.warning("Webhooks Journal: polling %s instead: %s", stream.tap_stream_id,
                            client.redact(exc))
+            # Written first, so a crash during the poll can't leave it marked.
+            _clear_baseline_polled(STATE, stream.tap_stream_id)
+            singer.write_state(STATE)
             STATE, _ = _poll(STATE, stream)
             continue
-        active.append(stream)
-        if any(written or status != SUBSCRIPTION_ACTIVE for _, (_, status, written) in set_up):
+        ready.append(stream)
+        if any(set_up.written or not set_up.active for _, set_up in set_ups):
             # Changes that the subscription in use didn't match never reached the
-            # journal, so the stream is polled again once this one is in use. A
-            # write that reads ACTIVE straight away still leaves that gap behind
-            # it. Written now so a failed run can't forget that.
-            _unmark(STATE, stream.tap_stream_id)
+            # journal, so the stream gets a baseline poll again once this one is in
+            # use. A write that reads ACTIVE straight away still leaves that gap
+            # behind it. Written now so a failed run can't forget that.
+            _clear_baseline_polled(STATE, stream.tap_stream_id)
             singer.write_state(STATE)
-        for kind, (subscription_id, status, _) in set_up:
-            if status == SUBSCRIPTION_ACTIVE:
-                continue
-            if status is None:
-                unconfirmed_since = time.monotonic()
-            else:
-                waiting[(stream.tap_stream_id, kind.state_key)] = (stream, subscription_id)
-    if _all_subscriptions(STATE, client) != stored:
+        for kind, set_up in set_ups:
+            if not set_up.active:
+                waiting[(stream.tap_stream_id, kind.state_key)] = (stream, set_up.subscription_id)
+            elif set_up.written:
+                activated.add(stream.tap_stream_id)
+    if _all_subscriptions(STATE) != stored:
         singer.write_state(STATE)
 
-    not_active = {stream.tap_stream_id for stream in _await_active(client, waiting)}
-    if unconfirmed_since is not None:
-        remaining = unconfirmed_since + UNCONFIRMED_SUBSCRIPTION_WAIT_SECONDS - time.monotonic()
-        if remaining > 0:
-            LOGGER.info("Webhooks Journal: waiting %d seconds for subscription changes to apply",
-                        remaining)
-            time.sleep(remaining)
-    for stream in active:
+    not_active_streams, activated_while_waiting = _await_active(client, waiting)
+    not_active = {stream.tap_stream_id for stream in not_active_streams}
+    if (activated | activated_while_waiting) - not_active:
+        time.sleep(SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS)
+    for stream in ready:
         if stream.tap_stream_id in not_active:
             STATE, _ = _poll(STATE, stream)
-    active = [stream for stream in active if stream.tap_stream_id not in not_active]
-    return STATE, active
+    return STATE, [stream for stream in ready if stream.tap_stream_id not in not_active]
 
 
 def sync(STATE, client, streams):
@@ -1067,24 +1245,25 @@ def sync(STATE, client, streams):
     client.check_available() first: once this starts, journal errors fail the
     sync like any other API error.
     """
-    STATE, active = _set_up_subscriptions(STATE, client, streams)
+    _start_journal_state(STATE, client.portal_id)
+    STATE, ready = _set_up_subscriptions(STATE, client, streams)
 
-    # A stream whose events weren't consumed for some offsets has to be polled
-    # again before its events can be trusted.
-    _unmark_all(STATE, keep={stream.tap_stream_id for stream in active})
-    if not active:
+    # A stream whose events weren't consumed for some offsets needs a new
+    # baseline poll before its events can be trusted.
+    _clear_all_baseline_polled(STATE, keep={stream.tap_stream_id for stream in ready})
+    if not ready:
         return STATE
 
-    if "offset" not in _journal_state(STATE, client.portal_id):
+    if OFFSET_KEY not in _journal_state(STATE):
         STATE = _pin_latest_offset(STATE, client)
-    STATE, ready = _backfill(STATE, active)
+    STATE, readable = _baseline_poll(STATE, ready)
 
     try:
-        STATE = _consume(STATE, client, ready)
+        STATE = _consume(STATE, client, readable)
     except JournalOffsetNotFoundException as exc:
         LOGGER.warning("Webhooks Journal: %s. Changes since then may have aged out, so every "
-                       "journal stream is polled from its bookmark again.", client.redact(exc))
-        _unmark_all(STATE)
+                       "journal stream gets a baseline poll from its bookmark again.", client.redact(exc))
+        _clear_all_baseline_polled(STATE)
         STATE = _pin_latest_offset(STATE, client)
-        STATE, _ = _backfill(STATE, active)
+        STATE, _ = _baseline_poll(STATE, ready)
     return STATE
