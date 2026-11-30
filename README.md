@@ -42,7 +42,9 @@ To run `tap-hubspot` with the configuration file, use this command:
 
 ## Webhooks Journal mode (optional)
 
-The `contacts`, `companies`, `deals`, `tickets` and custom object streams can learn which records changed from HubSpot's [Webhooks Journal](https://developers.hubspot.com/docs/api-reference/latest/webhooks-journal/guide) instead of paging through every record on each sync. The changed records are still read from the endpoints the tap uses today, so the emitted records, schemas, key properties and state stay compatible.
+The `contacts`, `companies`, `deals`, `tickets` and custom object streams can learn which records changed from HubSpot's [Webhooks Journal](https://developers.hubspot.com/docs/api-reference/latest/webhooks-journal/guide) instead of paging through every record on each sync. The changed records are read from the same endpoints polling uses, so emitted records, schemas, key properties and state are unchanged, and you can switch a stream back to polling at any time.
+
+Journal mode saves the most API calls when a small share of a stream's records change between syncs. Changed contacts, tickets and custom objects are read in batches of 100, but changed companies and deals are read one request per record, so a sync where most companies or deals changed can cost more than polling. It also picks up changes polling can miss: association-only changes (adding or removing an association doesn't always change a record's last modified time) and ticket archives.
 
 Opt in per stream with `webhooks_journal_streams`, as a JSON list or a comma-separated string. Custom object streams are listed by their stream name:
 
@@ -52,25 +54,23 @@ Opt in per stream with `webhooks_journal_streams`, as a JSON list or a comma-sep
 }
 ```
 
-- The tap requests a [client credentials token](https://developers.hubspot.com/docs/api-reference/latest/authentication/manage-oauth-tokens#generate-a-client-credentials-access-token) with the configured `client_id` and `client_secret` and these scopes, so the OAuth app must be able to use the Webhooks Journal API:
-  - `developer.webhooks_journal.read`
-  - `developer.webhooks_journal.subscriptions.read`
-  - `developer.webhooks_journal.subscriptions.write`
-- That token belongs to the app, not to one portal: it can read the journal and manage subscriptions for every portal that installed the app. Protect the `client_secret` like a credential to all of those portals' change data.
-- The tap only reads the journal for the portal the OAuth refresh token belongs to, as given by the token response. If the response does not say, the tap polls for that sync.
-- Journal reads use the generally available `2026-09` version of the Webhooks Journal API. Subscription calls use `2027-03-beta`, the only version that reports whether a subscription is active and accepts the sensitive property opt-in. If reading or writing a stream's subscription fails, the tap logs a warning and polls that stream for the sync.
-- Each stream in journal mode has an object subscription for the portal and its object type. A stream whose records include associations also has an association subscription for the associated object types it emits: contacts for their tickets and deals, tickets for their contacts, companies and deals, deals for their contacts, companies and deals, custom objects for their engagements, contacts, companies, deals and tickets, and companies for their contacts when `contacts_by_company` is selected. If HubSpot refuses that list because the app can't read one of the types (for example emails), whose associations polling can't read either, the subscription matches every associated type instead, and changes to types the stream doesn't emit are skipped. The tap saves each subscription's id in the state. Every sync reads them, and writes one again only when it is missing, deleted or no longer matches what the tap needs. A subscription found changed or deleted may have missed changes, so the stream's bookmark is moved back to five minutes before the subscription was last seen unchanged (or to the start date if that is not known) and the stream is polled once from there.
-- Adding or removing an association changes a record's emitted `associations` (or its `contacts_by_company` rows), but doesn't always change its last modified time: for example, associating a custom object or ticket with a contact leaves the contact's, and the custom object's, unchanged. Polling misses those changes until something else changes the record. In journal mode, a record whose associations changed is read again and emitted, like a record whose properties changed. A state saved before association subscriptions existed gets them on the next sync, and each stream that gets one is polled once, as for a new object subscription.
-- When a stream leaves journal mode, because it is removed from `webhooks_journal_streams`, deselected, or journal mode is turned off while `client_id` and `client_secret` are still configured, the tap deletes its subscriptions. A stream that stops emitting associations has its association subscription deleted. A subscription that can't be deleted is kept in the state and tried again on the next sync, without failing the sync.
-- Connections that use the same app on the same portal share one subscription of each kind per object type. If one of them removes a stream from journal mode, or stops emitting its associations, the subscription is deleted for the others too: they create it again on their next sync and poll that stream once.
-- Subscriptions include changes to sensitive properties. The journal only names the sensitive properties that changed, never their values; the tap reads the records through the normal CRM endpoints, as polling does.
-- A new or changed subscription takes a short while to start matching, and changes made before then never reach the journal. The tap waits until HubSpot reports every such subscription as active, for up to three minutes and then 10 more seconds, before it saves the journal's latest position and runs the stream's normal incremental sync once. A stream whose subscription is still not active is polled for that sync and checked again on the next one.
-- After that, syncs read only the journal. The stream's existing bookmark keeps advancing, so removing a stream from the list goes back to incremental polling.
-- The journal keeps changes for three days. If the saved position has aged out, the tap logs a warning, saves the latest position again and runs each journal stream's normal incremental sync once.
-- Deleted records are not emitted, as with polling, except deleted tickets, which are emitted with `archived: true` as polling does.
-- Changed contacts, tickets and custom objects are read 100 per batch request, plus one CRM v4 associations batch request per associated object type the stream emits when `associations` is selected, and one read of each object type pair's association type names per sync. Associations are emitted as polling emits them: every association type, including unlabeled and user-defined labels, in the same order and cut at the same first 100 per associated object type. A record whose associations of a type can't be rebuilt that way (a type HubSpot doesn't name, or more associations than one v4 batch response returns) has that type read on its own, one request per record. Changed companies and deals are read one request per record, like the companies sync does today. A record already read during the sync after its change occurred is not read again.
-- Journal files are downloaded from the HubSpot-provided Amazon S3 links without the app's token. A link to any other host, a redirect, or a file larger than 64 MiB fails the sync, as does a journal event for a different portal.
-- If `client_id` or `client_secret` is missing, an `api_key` or `hapikey` is used, or the token request fails, the tap logs a warning and polls those streams for that sync.
+Requirements:
+
+- OAuth only. With an `api_key` or `hapikey`, streams are polled.
+- `client_id` and `client_secret` in the config. The tap uses them to request a [client credentials token](https://developers.hubspot.com/docs/api-reference/latest/authentication/manage-oauth-tokens#generate-a-client-credentials-access-token) with the scopes `developer.webhooks_journal.read`, `developer.webhooks_journal.subscriptions.read` and `developer.webhooks_journal.subscriptions.write`, so the OAuth app must be allowed to use them.
+- That token belongs to the app, not to one portal: the app's client secret can read the journal and manage subscriptions for every portal that installed the app. Protect it accordingly.
+
+How it behaves:
+
+- The first sync of a stream in journal mode does a "baseline poll" once, waiting first for its subscriptions to become active, so changes made before then aren't missed. After that, syncs read only the journal.
+- HubSpot keeps journal changes for three days. If a stream hasn't synced for longer, the tap polls it once and continues from the journal.
+- Deletes are not emitted, as with polling, except deleted tickets, which are emitted with `archived: true`.
+- Subscriptions are shared by every connection that uses the same app on the same portal. Removing a stream from journal mode (or deselecting it, or turning journal mode off) deletes its subscriptions for the other connections too. They recreate them on their next sync and poll the stream once; association-only changes made in between are not recovered.
+- The tap polls a stream for that sync, with a warning, when `client_id` or `client_secret` is missing, API key auth is used, the token request fails, or it can't read or write the stream's subscription.
+
+Journal reads use the generally available `2026-09` Webhooks Journal API; subscription calls use `2027-03-beta`, which is needed for subscription status and the sensitive property opt-in.
+
+To check that journal mode emits the same records as polling, run each over the same data and compare the two Singer outputs with `scripts/compare_singer_outputs.py`.
 
 ## API Key Authentication (for development)
 
