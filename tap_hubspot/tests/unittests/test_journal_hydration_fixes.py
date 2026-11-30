@@ -102,6 +102,65 @@ class TestJournalContactsByCompany(ConfigTestCase):
         self.assertEqual(tap_hubspot.singer.get_offset(state, "contacts_by_company"), {"offset": 9})
 
 
+def journal_stream_for(stream_id, sync, catalogs=None):
+    stream = tap_hubspot.Stream(stream_id, sync, ["id"], "updatedAt", "INCREMENTAL")
+    ctx = tap_hubspot.Context({"streams": catalogs or [selected_catalog(stream_id)]})
+    return journal_hydration.make_journal_stream(stream, ctx, {}, JournalRun())
+
+
+class TestJournalPollsStartOver(ConfigTestCase):
+
+    def polled_state(self, stream_id, state, catalogs=None):
+        seen = []
+        sync = MagicMock(side_effect=lambda state, ctx: seen.append(copy.deepcopy(state)) or state)
+        with patch("singer.write_state"):
+            journal_stream_for(stream_id, sync, catalogs).poll(state)
+        return seen[0]["bookmarks"]
+
+    def test_companies_poll_drops_the_page_offsets_and_folds_in_the_earlier_sync_start(self):
+        state = {"bookmarks": {
+            "companies": {"property_hs_lastmodifieddate": "2026-11-10T00:00:00.000000Z",
+                          "current_sync_start": "2026-11-05T00:00:00.000000Z", "offset": {"offset": 77}},
+            "contacts_by_company": {"offset": {"offset": 70}}}}
+        bookmarks = self.polled_state("companies", state, [selected_catalog("companies"),
+                                                           selected_catalog("contacts_by_company")])
+        self.assertEqual(bookmarks["companies"]["property_hs_lastmodifieddate"], "2026-11-05T00:00:00.000000Z")
+        self.assertIsNone(bookmarks["companies"]["current_sync_start"])
+        self.assertFalse(tap_hubspot.singer.get_offset({"bookmarks": bookmarks}, "companies"))
+        self.assertFalse(tap_hubspot.singer.get_offset({"bookmarks": bookmarks}, "contacts_by_company"))
+
+    def test_earlier_bookmark_is_kept_and_the_older_key_is_read(self):
+        state = {"bookmarks": {"companies": {"hs_lastmodifieddate": "2026-11-01T00:00:00.000000Z",
+                                             "current_sync_start": "2026-11-05T00:00:00.000000Z"}}}
+        bookmarks = self.polled_state("companies", state)
+        self.assertEqual(bookmarks["companies"]["property_hs_lastmodifieddate"], "2026-11-01T00:00:00.000000Z")
+        self.assertIsNone(bookmarks["companies"]["current_sync_start"])
+
+    def test_deals_poll_drops_its_page_offset(self):
+        state = {"bookmarks": {"deals": {"property_hs_lastmodifieddate": "2026-11-10T00:00:00.000000Z",
+                                         "offset": {"offset": 12}}}}
+        bookmarks = self.polled_state("deals", state)
+        self.assertEqual(bookmarks["deals"]["property_hs_lastmodifieddate"], "2026-11-10T00:00:00.000000Z")
+        self.assertFalse(tap_hubspot.singer.get_offset({"bookmarks": bookmarks}, "deals"))
+
+    def test_poll_without_progress_left_behind_leaves_the_bookmark_alone(self):
+        state = {"bookmarks": {"contacts": {"updatedAt": "2026-11-10T00:00:00.000000Z"}}}
+        bookmarks = self.polled_state("contacts", state)
+        self.assertEqual(bookmarks, {"contacts": {"updatedAt": "2026-11-10T00:00:00.000000Z"}})
+
+    @patch("singer.write_state")
+    def test_polling_only_runs_still_resume_from_the_page_offset(self, _write_state):
+        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        seen = []
+        stream = tap_hubspot.Stream("deals", MagicMock(side_effect=lambda state, ctx: seen.append(
+            copy.deepcopy(state)) or state), ["dealId"], "property_hs_lastmodifieddate", "INCREMENTAL")
+        state = {"bookmarks": {"deals": {"offset": {"offset": 12}}}}
+        with patch("tap_hubspot.STREAMS", [stream]), \
+             patch("tap_hubspot.generate_custom_streams", return_value={}):
+            tap_hubspot.do_sync(state, {"streams": [selected_catalog("deals")]})
+        self.assertEqual(seen[0]["bookmarks"]["deals"]["offset"], {"offset": 12})
+
+
 class TestJournalSpecs(unittest.TestCase):
 
     def test_each_spec_bookmarks_the_key_polling_replicates_by(self):

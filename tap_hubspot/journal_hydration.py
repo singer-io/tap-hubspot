@@ -68,6 +68,8 @@ class JournalSpec:
     associated_types = attr.ib()
     # Whether deleted records are read and emitted, as polling lists them.
     reads_deleted = attr.ib(default=False)
+    # Other streams whose page offset the stream's poll resumes from.
+    child_offset_stream_ids = attr.ib(default=())
 
 
 @attr.s(frozen=True)
@@ -504,7 +506,8 @@ def catalog_schema(_stream_id, catalog):
 JOURNAL_SPECS = {
     "contacts": JournalSpec("0-1", tap.V3_BOOKMARK_KEYS, v3_emitter(contacts_source),
                             v3_associated_types("contacts", schema_file)),
-    "companies": JournalSpec("0-2", tap.V1_BOOKMARK_KEYS, emit_companies, companies_associated_types),
+    "companies": JournalSpec("0-2", tap.V1_BOOKMARK_KEYS, emit_companies, companies_associated_types,
+                             child_offset_stream_ids=(tap.CONTACTS_BY_COMPANY,)),
     "deals": JournalSpec("0-3", tap.V1_BOOKMARK_KEYS, emit_deals, deals_associated_types),
     "tickets": JournalSpec("0-5", tap.V3_BOOKMARK_KEYS, v3_emitter(tickets_source),
                            v3_associated_types("tickets", schema_file), reads_deleted=True),
@@ -531,11 +534,34 @@ def hydrate_and_emit(STATE, ctx, stream_id, changes, ceiling, run):
     return spec.emit(STATE, ctx, stream_id, catalog, mdata, changes, ceiling, run)
 
 
+def restart_interrupted_poll(STATE, stream_id):
+    """
+    Make the poll cover every change up to the journal offset pinned before it.
+    A poll that stopped part way leaves a page offset, which would make this one
+    skip the records listed before it, and companies also leave the time it
+    started, which this one would take as its own. Clear both, first moving the
+    bookmark back to that time if it is later.
+    """
+    spec = get_spec(stream_id)
+    for offset_stream_id in (stream_id,) + spec.child_offset_stream_ids:
+        if singer.get_offset(STATE, offset_stream_id):
+            STATE = singer.clear_offset(STATE, offset_stream_id)
+    started = tap.get_current_sync_start(STATE, stream_id)
+    if started is not None:
+        bookmark_key = spec.bookmark_keys[0]
+        older_bookmark_key = spec.bookmark_keys[1] if len(spec.bookmark_keys) > 1 else None
+        bookmark = utils.strptime_to_utc(tap.get_start(STATE, stream_id, bookmark_key, older_bookmark_key))
+        STATE = singer.write_bookmark(STATE, stream_id, bookmark_key, utils.strftime(min(bookmark, started)))
+        STATE = tap.write_current_sync_start(STATE, stream_id, None)
+    return STATE
+
+
 def make_journal_stream(stream, ctx, custom_objects, run):
     stream_id = stream.tap_stream_id
     spec = get_spec(stream_id)
 
     def poll(STATE):
+        STATE = restart_interrupted_poll(STATE, stream_id)
         try:
             return tap.run_stream_sync(STATE, ctx, stream, custom_objects)
         except tap.SourceUnavailableException as ex:
