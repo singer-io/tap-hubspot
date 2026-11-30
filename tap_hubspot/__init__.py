@@ -69,6 +69,19 @@ ASSOCIATION_RESPONSE_KEYS = {"contact": "contacts", "company": "companies",
 V1_BOOKMARK_KEYS = ('property_hs_lastmodifieddate', 'hs_lastmodifieddate')
 V3_BOOKMARK_KEYS = ('updatedAt',)
 JOURNAL_BOOKMARK_KEYS = {"companies": V1_BOOKMARK_KEYS, "deals": V1_BOOKMARK_KEYS}
+# The association types each v3 stream's list request asks for.
+V3_REQUESTED_ASSOCIATIONS = {
+    "contacts": "tickets,companies,deals",
+    "tickets": "contact,company,deals",
+    "custom_objects": "emails,meetings,notes,tasks,calls,conversations,contacts,companies,deals,tickets",
+}
+# The object type of each association type the v3 streams request, and of each
+# association list in a v1 deal.
+ASSOCIATION_OBJECT_TYPE_IDS = {"contact": "0-1", "contacts": "0-1", "company": "0-2", "companies": "0-2",
+                               "deals": "0-3", "tickets": "0-5", "tasks": "0-27", "notes": "0-46",
+                               "meetings": "0-47", "calls": "0-48", "emails": "0-49"}
+DEAL_ASSOCIATION_OBJECT_TYPE_IDS = {"associatedVids": "0-1", "associatedCompanyIds": "0-2",
+                                    "associatedDealIds": "0-3"}
 
 DEFAULT_CHUNK_SIZE = 1000 * 60 * 60 * 24
 
@@ -296,8 +309,12 @@ def load_associated_company_schema():
     associated_company_schema['properties']['portal-id'] = associated_company_schema['properties'].pop('portalId')
     return associated_company_schema
 
+def load_schema_file(entity_name):
+    """The stream's schema file, without the properties load_schema reads from HubSpot."""
+    return utils.load_json(get_abs_path('schemas/{}.json'.format(entity_name)))
+
 def load_schema(entity_name):
-    schema = utils.load_json(get_abs_path('schemas/{}.json'.format(entity_name)))
+    schema = load_schema_file(entity_name)
     if entity_name in ["contacts", "companies", "deals", "tickets"]:
         custom_schema = get_custom_schema(entity_name)
 
@@ -701,7 +718,7 @@ def get_contacts_params(catalog, mdata):
     return {
         'limit': 100,
         'properties': get_selected_property_fields(catalog, mdata),
-        'associations': 'tickets,companies,deals'
+        'associations': V3_REQUESTED_ASSOCIATIONS['contacts']
     }
 
 def sync_contacts(STATE, ctx):
@@ -1001,7 +1018,7 @@ def sync_v3_stream(STATE, ctx, stream_id, params, primary_key="id", bookmark_key
 
 def get_tickets_params(catalog, mdata):
     return {'limit': 100,
-            'associations': 'contact,company,deals',
+            'associations': V3_REQUESTED_ASSOCIATIONS['tickets'],
             'properties': get_selected_property_fields(catalog, mdata),
             }
 
@@ -1503,7 +1520,7 @@ def sync_custom_objects(stream_id, primary_key, bookmark_key, catalog, STATE, pa
 
 def get_custom_object_params(catalog, mdata):
     return {'limit': 100,
-            'associations': 'emails,meetings,notes,tasks,calls,conversations,contacts,companies,deals,tickets',
+            'associations': V3_REQUESTED_ASSOCIATIONS['custom_objects'],
             'properties': get_selected_property_fields(catalog, mdata),
             'archived': False
             }
@@ -1902,7 +1919,48 @@ def make_journal_stream(stream, ctx, custom_objects, run_schemas):
 
     object_type_id = JOURNAL_OBJECT_TYPE_IDS.get(stream_id) or CUSTOM_OBJECT_TYPE_IDS[stream_id]
     return webhooks_journal.JournalStream(stream_id, object_type_id, poll, emit,
-                                          JOURNAL_BOOKMARK_KEYS.get(stream_id, V3_BOOKMARK_KEYS))
+                                          JOURNAL_BOOKMARK_KEYS.get(stream_id, V3_BOOKMARK_KEYS),
+                                          get_journal_associated_object_type_ids(stream_id, ctx))
+
+def get_emitted_association_names(stream_id, catalog, mdata):
+    """The association types, as the stream requests them, whose associations polling emits."""
+    if stream_id == 'deals':
+        schema = load_schema_file('deals')
+        if not get_deals_params(mdata)[0]['includeAssociations']:
+            return []
+        keys = schema['properties'].get('associations', {}).get('properties') or {}
+        # A deal read by id returns every list, and the Transformer keeps the schema's.
+        return list(keys) if keys else None
+    if stream_id in ('contacts', 'tickets'):
+        schema, requested = load_schema_file(stream_id), V3_REQUESTED_ASSOCIATIONS[stream_id]
+    else:
+        schema, requested = catalog.get('schema') or {}, V3_REQUESTED_ASSOCIATIONS['custom_objects']
+    if 'associations' not in schema.get('properties', {}):
+        return []
+    return get_emitted_association_types([name for name in requested.split(',') if name], schema)
+
+def get_journal_associated_object_type_ids(stream_id, ctx):
+    """
+    The object types whose association changes alter the records the stream emits:
+    () when it emits no associations, or None when a type it emits has no known id.
+    """
+    if stream_id == 'companies':
+        # Companies carry no associations, but contacts_by_company is emitted with them.
+        return ("0-1",) if CONTACTS_BY_COMPANY in ctx.selected_stream_ids else ()
+    catalog = ctx.get_catalog_from_id(stream_id)
+    mdata = metadata.to_map(catalog.get('metadata'))
+    if not is_field_emitted(mdata, 'associations'):
+        return ()
+    names = get_emitted_association_names(stream_id, catalog, mdata)
+    if names is None:
+        return None
+    by_name = DEAL_ASSOCIATION_OBJECT_TYPE_IDS if stream_id == 'deals' else ASSOCIATION_OBJECT_TYPE_IDS
+    object_type_ids = [by_name.get(name) for name in names]
+    if None in object_type_ids:
+        LOGGER.info("Webhooks Journal: %s emits associations of a type without a known object "
+                    "type id, so it subscribes to association changes of every type", stream_id)
+        return None
+    return tuple(sorted(set(object_type_ids)))
 
 def get_journal_stream_ids_by_type():
     """Every stream that can be read from the journal, by object type id."""
@@ -2009,8 +2067,7 @@ def do_sync(STATE, catalog):
     journal_stream_ids = {stream.tap_stream_id for stream in journal_streams}
     if journal_client:
         STATE = webhooks_journal.delete_unused_subscriptions(
-            STATE, journal_client, {stream.object_type_id for stream in journal_streams},
-            get_journal_stream_ids_by_type())
+            STATE, journal_client, journal_streams, get_journal_stream_ids_by_type())
     journal_synced = False
     for stream in selected_streams:
         if stream.parent_tap_stream_id:
