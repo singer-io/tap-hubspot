@@ -724,6 +724,17 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
     if len(company_ids) == 0:
         return STATE
 
+    write_contacts_by_company_records(STATE, ctx, company_ids)
+    STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
+    singer.write_state(STATE)
+    return STATE
+
+def write_contacts_by_company_records(STATE, ctx, company_ids):
+    """
+    Write the contacts_by_company records of these companies, without the offset
+    polling resumes from: journal mode reads companies by id, so an offset from
+    it would make a later poll skip companies.
+    """
     schema = load_schema(CONTACTS_BY_COMPANY)
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
@@ -740,9 +751,6 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
                               'contact-id' : contact['id']}
                     record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
                     singer.write_record("contacts_by_company", record, time_extracted=utils.now())
-    STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
-    singer.write_state(STATE)
-    return STATE
 
 default_company_params = {
     'limit': 250, 'properties': ["createdate", "hs_lastmodifieddate"]

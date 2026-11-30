@@ -1931,8 +1931,7 @@ class TestCompanyHydration(JournalConfigTestCase):
                                                                           "timestamp": 1762000000000}}}
 
         with patch("tap_hubspot.request", side_effect=[response(200, company), None]) as by_id, \
-             patch("tap_hubspot._sync_contacts_by_company_batch_read",
-                   side_effect=lambda state, ctx, ids: state) as contacts_by_company:
+             patch("tap_hubspot.write_contacts_by_company_records") as contacts_by_company:
             state = journal_hydration.hydrate_and_emit({}, ctx, "companies", ObjectChanges(["9", "10"], []),
                                                  utc(2026, 12, 1), JournalRun())
 

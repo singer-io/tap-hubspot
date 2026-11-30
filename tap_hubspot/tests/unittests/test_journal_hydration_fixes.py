@@ -1,9 +1,16 @@
 import copy
+import datetime
 import unittest
 from unittest.mock import MagicMock, patch
 
 import tap_hubspot
 from tap_hubspot import journal_hydration
+from tap_hubspot.journal_hydration import JournalRun
+from tap_hubspot.webhooks_journal import ObjectChanges
+
+
+def utc(*args):
+    return datetime.datetime(*args, tzinfo=datetime.timezone.utc)
 
 
 def response(status_code, body=None):
@@ -24,6 +31,9 @@ def company(company_id):
 
 
 COMPANY_SCHEMA = {"type": "object", "properties": {"companyId": {"type": ["null", "integer"]}}}
+SCHEMAS = {"companies": COMPANY_SCHEMA,
+           "contacts_by_company": {"type": "object", "properties": {"company-id": {"type": ["null", "string"]},
+                                                                    "contact-id": {"type": ["null", "string"]}}}}
 
 
 class ConfigTestCase(unittest.TestCase):
@@ -59,6 +69,37 @@ class TestCompaniesPollTwiceInOneRun(ConfigTestCase):
 
         self.assertEqual([params.get("offset") for params in listed_params], [None, 5, None, 5])
         self.assertNotIn("offset", tap_hubspot.default_company_params)
+
+
+@patch("singer.write_state")
+@patch("singer.write_schema")
+@patch("singer.write_record")
+@patch("tap_hubspot.load_schema", side_effect=lambda stream_id: copy.deepcopy(SCHEMAS[stream_id]))
+class TestJournalContactsByCompany(ConfigTestCase):
+
+    def test_journal_companies_write_contacts_by_company_without_an_offset(self, _load, write_record, _ws, write_state):
+        ctx = tap_hubspot.Context({"streams": [selected_catalog("companies"),
+                                               selected_catalog("contacts_by_company")]})
+        associations = response(200, {"results": [{"from": {"id": "9"}, "to": [{"id": "40"}]}]})
+        with patch("tap_hubspot.request", return_value=response(200, company(9))), \
+             patch("tap_hubspot.post_search_endpoint", return_value=associations):
+            state = journal_hydration.hydrate_and_emit({}, ctx, "companies", ObjectChanges(["9"], []),
+                                                       utc(2026, 12, 1), JournalRun())
+
+        self.assertIn(("contacts_by_company", {"company-id": "9", "contact-id": "40"}),
+                      [(call.args[0], call.args[1]) for call in write_record.call_args_list])
+        self.assertIsNone(tap_hubspot.singer.get_offset(state, "contacts_by_company"))
+        for call in write_state.call_args_list:
+            self.assertIsNone(tap_hubspot.singer.get_offset(call.args[0], "contacts_by_company"))
+
+    def test_polling_still_resumes_contacts_by_company_from_its_offset(self, _load, _wr, _ws, _wst):
+        ctx = tap_hubspot.Context({"streams": [selected_catalog("companies"),
+                                               selected_catalog("contacts_by_company")]})
+        associations = response(200, {"results": []})
+        with patch("tap_hubspot.post_search_endpoint", return_value=associations):
+            state = tap_hubspot._sync_contacts_by_company_batch_read(  # pylint: disable=protected-access
+                {"currently_syncing": "companies"}, ctx, [7, 9])
+        self.assertEqual(tap_hubspot.singer.get_offset(state, "contacts_by_company"), {"offset": 9})
 
 
 class TestJournalSpecs(unittest.TestCase):

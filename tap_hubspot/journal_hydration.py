@@ -385,8 +385,7 @@ def emit_companies(STATE, ctx, stream_id, catalog, mdata, changes, ceiling, run)
         # Polling reads these once per page of companies, so reading them in the
         # same batches keeps each request to the size polling sends.
         for chunk in chunks(company_ids, tap.default_company_params['limit']):
-            STATE = tap._sync_contacts_by_company_batch_read(STATE, ctx, chunk)  # pylint: disable=protected-access
-        STATE = singer.clear_offset(STATE, tap.CONTACTS_BY_COMPANY)
+            tap.write_contacts_by_company_records(STATE, ctx, chunk)
 
     return advance_journal_bookmark(STATE, stream_id, bookmark_keys, max_modified, ceiling)
 
