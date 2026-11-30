@@ -364,14 +364,14 @@ def emit_journal_records(stream_id, records, schema, mdata, stream_alias, get_mo
 def advance_journal_bookmark(STATE, stream_id, bookmark_keys, max_modified, ceiling):
     """
     Keep the polling bookmark moving in journal mode so turning it off resumes incrementally.
-    Capped at the newest event consumed: a hydrated record can be newer than changes to
-    other records that are still further along in the journal.
+    Capped at the newest event consumed, less the clock skew margin: a hydrated record can
+    be newer than changes to other records that are still further along in the journal.
     """
     if max_modified is None or ceiling is None:
         return STATE
     bookmark_key = bookmark_keys[0]
     older_bookmark_key = bookmark_keys[1] if len(bookmark_keys) > 1 else None
-    candidate = min(max_modified, ceiling)
+    candidate = min(max_modified, ceiling - webhooks_journal.CLOCK_SKEW_MARGIN)
     current = utils.strptime_to_utc(tap.get_start(STATE, stream_id, bookmark_key, older_bookmark_key))
     if candidate > current:
         STATE = singer.write_bookmark(STATE, stream_id, bookmark_key, utils.strftime(candidate))

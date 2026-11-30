@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import tap_hubspot
-from tap_hubspot import journal_hydration
+from tap_hubspot import journal_hydration, webhooks_journal
 from tap_hubspot.journal_hydration import JournalRun
 from tap_hubspot.webhooks_journal import ObjectChanges
 
@@ -220,6 +220,20 @@ class TestForbiddenAssociationTypes(ConfigTestCase):
         self.assertEqual(len([url for url in api.get_calls if url.endswith("/types")]), 1)
         self.assertEqual(len([url for url in api.get_calls if not url.endswith("/types")]), 150)
         self.assertTrue(all("Webhooks Journal:" in line for line in logs.output))
+
+
+class TestJournalBookmarkCeiling(ConfigTestCase):
+
+    def test_bookmark_stops_short_of_the_newest_event_by_the_clock_skew_margin(self):
+        state = journal_hydration.advance_journal_bookmark(
+            {}, "contacts", tap_hubspot.V3_BOOKMARK_KEYS, utc(2026, 11, 1, 13), utc(2026, 11, 1, 12))
+        self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"],
+                         tap_hubspot.utils.strftime(utc(2026, 11, 1, 12) - webhooks_journal.CLOCK_SKEW_MARGIN))
+
+    def test_record_older_than_the_margin_sets_the_bookmark_itself(self):
+        state = journal_hydration.advance_journal_bookmark(
+            {}, "deals", tap_hubspot.V1_BOOKMARK_KEYS, utc(2026, 11, 1, 10), utc(2026, 11, 1, 12))
+        self.assertEqual(state["bookmarks"]["deals"]["property_hs_lastmodifieddate"], "2026-11-01T10:00:00.000000Z")
 
 
 class TestJournalSpecs(unittest.TestCase):

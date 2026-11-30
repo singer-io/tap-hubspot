@@ -1704,7 +1704,8 @@ class TestHydration(JournalConfigTestCase):
         self.assertEqual(params, {"archived": True})
         self.assertTrue(records_written(write_record)[0][1]["archived"])
 
-    def test_bookmark_advances_from_hydrated_records_capped_at_the_newest_event(self, _load, _wr, _ws, _wst):
+    def test_bookmark_advances_from_hydrated_records_capped_at_the_newest_event_less_the_skew_margin(
+            self, _load, _wr, _ws, _wst):
         ctx = self.ctx(v3_catalog("contacts"))
         state = {"bookmarks": {"contacts": {"updatedAt": "2026-10-01T00:00:00.000000Z"}}}
 
@@ -1718,7 +1719,7 @@ class TestHydration(JournalConfigTestCase):
         state = hydrate(state, contact("101"), utc(2026, 11, 1, 9))
         self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"], "2026-11-01T10:00:00.000000Z")
         state = hydrate(state, dict(contact("101"), updatedAt="2026-11-05T00:00:00.000Z"), utc(2026, 11, 3))
-        self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"], "2026-11-03T00:00:00.000000Z")
+        self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"], "2026-11-02T23:55:00.000000Z")
 
     def test_backfill_marker_in_the_bookmark_does_not_change_polling(self, _load, write_record, _ws, _wst):
         state = {"currently_syncing": "contacts",
