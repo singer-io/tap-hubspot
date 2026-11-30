@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-import collections
 import datetime
 import pytz
 import itertools
 import os
 import re
-import urllib.parse
 import sys
 import json
 # pylint: disable=import-error,too-many-statements
@@ -32,9 +30,6 @@ class InvalidAuthException(Exception):
 class SourceUnavailableException(Exception):
     pass
 
-class BatchReadError(Exception):
-    """A batch read reported an error other than not finding an id."""
-
 class DependencyException(Exception):
     pass
 
@@ -55,40 +50,16 @@ BASE_URL = "https://api.hubapi.com"
 
 CONTACTS_BY_COMPANY = "contacts_by_company"
 
-JOURNAL_OBJECT_TYPE_IDS = {"contacts": "0-1", "companies": "0-2", "deals": "0-3", "tickets": "0-5"}
-# Filled from the schemas response when the custom object streams are set up for a sync.
-CUSTOM_OBJECT_TYPE_IDS = {}
-HYDRATION_BATCH_SIZE = 100
-# The category batch reads give an id they found nothing for: no such record, or
-# no associations of the requested type.
-BATCH_READ_NOT_FOUND = "OBJECT_NOT_FOUND"
-# The list endpoint keys inline associations by the associated type's lowercased
-# plural form, which differs from some of the names the streams request them by.
-ASSOCIATION_RESPONSE_KEYS = {"contact": "contacts", "company": "companies",
-                             "conversations": "conversation sessions"}
-# The list endpoint orders inline associations by category, then type id, then
-# associated id, and returns the first this many per associated type.
-ASSOCIATION_CATEGORY_ORDER = {"HUBSPOT_DEFINED": 0, "USER_DEFINED": 1}
-LIST_ASSOCIATIONS_LIMIT = 100
-# {(from_type, to_type): {type id: list endpoint type name}}, read once per sync.
-ASSOCIATION_TYPE_NAMES = {}
-# The keys each journal stream's polling sync reads its bookmark from, in the order it tries them.
+# The keys the deals/companies (v1) and v3 CRM object syncs read their bookmark
+# from, in the order they try them.
 V1_BOOKMARK_KEYS = ('property_hs_lastmodifieddate', 'hs_lastmodifieddate')
 V3_BOOKMARK_KEYS = ('updatedAt',)
-JOURNAL_BOOKMARK_KEYS = {"companies": V1_BOOKMARK_KEYS, "deals": V1_BOOKMARK_KEYS}
 # The association types each v3 stream's list request asks for.
 V3_REQUESTED_ASSOCIATIONS = {
     "contacts": "tickets,companies,deals",
     "tickets": "contact,company,deals",
     "custom_objects": "emails,meetings,notes,tasks,calls,conversations,contacts,companies,deals,tickets",
 }
-# The object type of each association type the v3 streams request, and of each
-# association list in a v1 deal.
-ASSOCIATION_OBJECT_TYPE_IDS = {"contact": "0-1", "contacts": "0-1", "company": "0-2", "companies": "0-2",
-                               "deals": "0-3", "tickets": "0-5", "tasks": "0-27", "notes": "0-46",
-                               "meetings": "0-47", "calls": "0-48", "emails": "0-49"}
-DEAL_ASSOCIATION_OBJECT_TYPE_IDS = {"associatedVids": "0-1", "associatedCompanyIds": "0-2",
-                                    "associatedDealIds": "0-3"}
 
 DEFAULT_CHUNK_SIZE = 1000 * 60 * 60 * 24
 
@@ -1589,7 +1560,7 @@ def generate_custom_streams(mode, catalog=None):
         catalog (dict): The catalog containing stream information.
 
     Returns:
-        List[dict] or List[str]: Returns list of custom streams (contains dictionary) in DISCOVER mode and a list of custom object names in SYNC mode.
+        List[dict] or Dict[str, str]: Returns list of custom streams (contains dictionary) in DISCOVER mode and the custom object stream names, each with its object type id, in SYNC mode.
     """
     custom_objects_schema_url = get_url("custom_objects_schema")
     standard_streams = [stream.tap_stream_id for stream in STREAMS]
@@ -1620,10 +1591,9 @@ def generate_custom_streams(mode, catalog=None):
 
     elif mode == "SYNC":
         rename_stream = lambda stream: f'custom_object_{stream}' if stream in standard_streams else stream
-        custom_objects = []
-        for custom_object in gen_request_custom_objects("custom_objects_schema", custom_objects_schema_url, {}, 'results', "paging"):
-            custom_objects.append(rename_stream(custom_object["name"]))
-            CUSTOM_OBJECT_TYPE_IDS[custom_objects[-1]] = custom_object.get("objectTypeId")
+        # The object type id is what the Webhooks Journal identifies the stream's records by.
+        custom_objects = {rename_stream(custom_object["name"]): custom_object.get("objectTypeId")
+                          for custom_object in gen_request_custom_objects("custom_objects_schema", custom_objects_schema_url, {}, 'results', "paging")}
         if len(custom_objects) > 0:
             for stream in catalog["streams"]:
                 if stream["tap_stream_id"] in custom_objects:
@@ -1677,433 +1647,10 @@ def deselect_unselected_fields(catalog):
                     LOGGER.info("Deselecting %s", breadcrumb['breadcrumb'][1])
                     breadcrumb['metadata']['selected'] = False
 
-def chunks(items, size):
-    for start in range(0, len(items), size):
-        yield items[start:start + size]
-
-def is_field_emitted(mdata, field_name):
-    """Mirrors singer's Transformer, which only drops deselected or unsupported fields."""
-    field_mdata = mdata.get(('properties', field_name), {})
-    if field_mdata.get('inclusion') == 'automatic':
-        return True
-    return field_mdata.get('selected') is not False and field_mdata.get('inclusion') != 'unsupported'
-
-@backoff.on_exception(backoff.constant,
-                      BatchReadError,
-                      max_tries=5,
-                      jitter=None,
-                      interval=10)
-def post_batch_read(url, body, params=None):
-    """
-    A batch read's response body. A forbidden read raises SourceUnavailableException.
-    Any per-id error other than not found is raised (after retries) rather than
-    read as a missing id, so the change it belongs to isn't skipped.
-    """
-    data = post_search_endpoint(url, body, params=params, forbidden_as_unavailable=True).json()
-    errors = [error for error in data.get('errors') or []
-              if not isinstance(error, dict) or error.get('category') != BATCH_READ_NOT_FOUND]
-    if errors:
-        raise BatchReadError("Batch read {} returned errors: {}".format(url, sanitize_error_message(errors)))
-    return data
-
-def get_emitted_association_types(association_types, schema):
-    """
-    The association types whose response key the Transformer keeps. It drops
-    keys the schema's associations object doesn't list, so polling never emits
-    those types.
-    """
-    association_schema = schema.get('properties', {}).get('associations', {})
-    keys = association_schema.get('properties') or {}
-    patterns = association_schema.get('patternProperties') or {}
-    if not keys and not patterns:
-        return association_types
-    return [name for name in association_types
-            if ASSOCIATION_RESPONSE_KEYS.get(name, name) in keys
-            or any(re.match(pattern, ASSOCIATION_RESPONSE_KEYS.get(name, name)) for pattern in patterns)]
-
-def get_association_type_names(from_type, to_type):
-    """
-    The list endpoint's name for each of a pair's association types, by type id,
-    read once per sync. An id listed more than once has no single name, so it is
-    left out and records with that type are read the way polling reads them.
-    """
-    key = (from_type, to_type)
-    if key not in ASSOCIATION_TYPE_NAMES:
-        url = get_url('association_types', from_type=from_type, to_type=to_type)
-        types = request(url).json().get('results') or []
-        id_counts = collections.Counter(str(association_type['id']) for association_type in types)
-        ASSOCIATION_TYPE_NAMES[key] = {str(association_type['id']): association_type['name']
-                                       for association_type in types
-                                       if id_counts[str(association_type['id'])] == 1}
-    return ASSOCIATION_TYPE_NAMES[key]
-
-def build_list_associations(row, type_names):
-    """
-    A v4 associations batch read row in the list endpoint's shape: one entry per
-    associated record and association type, in the list endpoint's order, cut at
-    its limit. Past the limit the list endpoint also returns a paging cursor, which
-    no schema emits. None when the row can't be matched: a paged row may lack
-    entries that sort into the first page, and a type without a known name or
-    category can't be named or placed.
-    """
-    if row.get('paging'):
-        return None
-    entries = []
-    for associated in row['to']:
-        for association_type in associated['associationTypes']:
-            name = type_names.get(str(association_type['typeId']))
-            category = ASSOCIATION_CATEGORY_ORDER.get(association_type['category'])
-            if name is None or category is None:
-                return None
-            entries.append(((category, int(association_type['typeId']), int(associated['toObjectId'])),
-                            {'id': str(associated['toObjectId']), 'type': name}))
-    entries.sort(key=lambda entry: entry[0])
-    return {'results': [entry for _, entry in entries[:LIST_ASSOCIATIONS_LIMIT]]}
-
-def add_associations_read_by_id(url, from_type, record, to_types, archived):
-    """Add the list endpoint's associations of to_types to a record, from the v3 read by id."""
-    path_id = urllib.parse.quote(str(record['id']), safe='')
-    try:
-        resp = request(f"{url}/{path_id}", {'associations': ','.join(to_types), 'archived': archived},
-                       missing_ok=True)
-    except SourceUnavailableException as ex:
-        LOGGER.warning("Leaving %s associations out of %s record %s: %s",
-                       ",".join(to_types), from_type, record['id'], sanitize_error_message(ex))
-        return
-    if resp is None:
-        LOGGER.warning("Leaving %s associations out of %s record %s: it was not found",
-                       ",".join(to_types), from_type, record['id'])
-        return
-    associations = resp.json().get('associations') or {}
-    for to_type in to_types:
-        key = ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)
-        if key in associations:
-            record['associations'][key] = associations[key]
-
-def read_v3_records_by_id(url, from_type, params, object_ids, archived, mdata, schema):
-    """
-    Batch read v3 records with the properties and associations of the stream's list
-    request, and rebuild them in the list endpoint's shape. Associations come from
-    the v4 batch read, which returns every association type of a pair, where the v3
-    one leaves out unlabeled and user-defined types. A record whose associations of
-    a type can't be rebuilt is read on its own for that type, from the v3 read by
-    id, which returns them as the list endpoint does. Ids the batch read doesn't
-    return are skipped.
-    """
-    records = []
-    properties = [name for name in params['properties'].split(',') if name]
-    association_types = []
-    emitted_types = set()
-    if is_field_emitted(mdata, 'associations'):
-        requested_types = [name for name in params['associations'].split(',') if name]
-        emitted_types = set(get_emitted_association_types(requested_types, schema))
-        # A type the schema drops only decides whether a record emits an empty
-        # associations object, so it is read last, for records no other type answered.
-        association_types = ([name for name in requested_types if name in emitted_types] +
-                             [name for name in requested_types if name not in emitted_types])
-    for chunk in chunks(object_ids, HYDRATION_BATCH_SIZE):
-        body = {'inputs': [{'id': object_id} for object_id in chunk], 'properties': properties}
-        data = post_batch_read(url + '/batch/read', body, params={'archived': archived})
-        by_id = {record['id']: record for record in data.get('results', [])}
-        found_ids = [object_id for object_id in chunk if object_id in by_id]
-        read_alone = {}
-
-        for to_type in association_types:
-            emitted = to_type in emitted_types
-            assoc_ids = found_ids if emitted else [
-                object_id for object_id in found_ids if 'associations' not in by_id[object_id]]
-            if not assoc_ids:
-                continue
-            assoc_url = get_url('associations_batch_read', from_type=from_type, to_type=to_type)
-            assoc_body = {'inputs': [{'id': object_id} for object_id in assoc_ids]}
-            try:
-                # The list endpoint leaves out types with no associations, and the
-                # whole field when there are none, which the batch read matches by
-                # returning no row for that id.
-                assoc_rows = [row for row in post_batch_read(assoc_url, assoc_body).get('results', [])
-                              if row.get('to') and str(row['from']['id']) in by_id]
-                type_names = get_association_type_names(from_type, to_type) if emitted and assoc_rows else {}
-            except SourceUnavailableException as ex:
-                # A token that can't read a type gets no rows for it, so the type's
-                # key is left out, as it is for records without associations.
-                LOGGER.warning("Leaving %s associations out of %s records: %s",
-                               to_type, from_type, sanitize_error_message(ex))
-                continue
-            for row in assoc_rows:
-                record = by_id[str(row['from']['id'])]
-                associations = record.setdefault('associations', {})
-                if not emitted:
-                    continue
-                rebuilt = build_list_associations(row, type_names)
-                if rebuilt is None:
-                    read_alone.setdefault(record['id'], []).append(to_type)
-                else:
-                    associations[ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)] = rebuilt
-
-        for object_id, to_types in read_alone.items():
-            add_associations_read_by_id(url, from_type, by_id[object_id], to_types, archived)
-
-        records.extend(by_id[object_id] for object_id in found_ids)
-    return records
-
-def read_v1_records_by_id(endpoint, id_key, object_ids, params=None):
-    records = []
-    for object_id in object_ids:
-        path_id = urllib.parse.quote(str(object_id), safe='')
-        resp = request(get_url(endpoint, **{id_key: path_id}), dict(params or {}), missing_ok=True)
-        if resp is not None:
-            records.append(resp.json())
-    return records
-
-def write_journal_schema(run_schemas, stream_id, load, key_properties, bookmark_properties=None, stream_alias=None):
-    if stream_id not in run_schemas:
-        run_schemas[stream_id] = load()
-        singer.write_schema(stream_id, run_schemas[stream_id], key_properties, bookmark_properties, stream_alias)
-    return run_schemas[stream_id]
-
-def emit_journal_records(stream_id, records, schema, mdata, stream_alias, get_modified_time):
-    """Transform and write records the way the polling sync does. Returns the newest modified time."""
-    max_modified = None
-    with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as transformer:
-        with metrics.record_counter(stream_id) as counter:
-            for row in records:
-                modified_time = get_modified_time(row)
-                record = transformer.transform(lift_properties_and_versions(row), schema, mdata)
-                singer.write_record(stream_id, record, stream_alias, time_extracted=utils.now())
-                counter.increment()
-                if modified_time and (max_modified is None or modified_time > max_modified):
-                    max_modified = modified_time
-    return max_modified
-
-def advance_journal_bookmark(STATE, stream_id, bookmark_key, max_modified, ceiling, older_bookmark_key=None):
-    """
-    Keep the polling bookmark moving in journal mode so turning it off resumes incrementally.
-    Capped at the newest event consumed: a hydrated record can be newer than changes to
-    other records that are still further along in the journal.
-    """
-    if max_modified is None or ceiling is None:
-        return STATE
-    candidate = min(max_modified, ceiling)
-    current = utils.strptime_to_utc(get_start(STATE, stream_id, bookmark_key, older_bookmark_key))
-    if candidate > current:
-        STATE = singer.write_bookmark(STATE, stream_id, bookmark_key, utils.strftime(candidate))
-    return STATE
-
-def emit_journal_companies(STATE, ctx, catalog, mdata, changes, ceiling, run_schemas):
-    bookmark_key, older_bookmark_key = JOURNAL_BOOKMARK_KEYS['companies']
-    schema = write_journal_schema(run_schemas, 'companies', lambda: load_schema('companies'),
-                                  ["companyId"], [bookmark_key], catalog.get('stream_alias'))
-    records = read_v1_records_by_id('companies_detail', 'company_id', changes.upserted_ids)
-    company_ids = [record['companyId'] for record in records]
-    max_modified = emit_journal_records(
-        'companies', records, schema, mdata, catalog.get('stream_alias'),
-        lambda row: get_v1_modified_time(row['properties'], 'hs_lastmodifieddate'))
-
-    if CONTACTS_BY_COMPANY in ctx.selected_stream_ids:
-        write_journal_schema(run_schemas, CONTACTS_BY_COMPANY, lambda: load_schema(CONTACTS_BY_COMPANY),
-                             ["company-id", "contact-id"])
-        for chunk in chunks(company_ids, default_company_params['limit']):
-            STATE = _sync_contacts_by_company_batch_read(STATE, ctx, chunk)
-        STATE = singer.clear_offset(STATE, CONTACTS_BY_COMPANY)
-
-    return advance_journal_bookmark(STATE, 'companies', bookmark_key, max_modified, ceiling,
-                                    older_bookmark_key=older_bookmark_key)
-
-def read_deals_by_id(deal_ids, params):
-    """
-    Read deals by id with the params polling lists them with, trimmed to what that
-    list request returns: the by-id endpoint ignores those params and always
-    returns associations and every property.
-    """
-    detail_params = {key: value for key, value in params.items() if key != 'limit'}
-    records = read_v1_records_by_id('deals_detail', 'deal_id', deal_ids, detail_params)
-    for record in records:
-        if not params['includeAssociations']:
-            record.pop('associations', None)
-        if not params.get('includeAllProperties'):
-            record['properties'] = {name: value for name, value in record.get('properties', {}).items()
-                                    if name in params['properties']}
-    return records
-
-def emit_journal_deals(STATE, catalog, mdata, changes, ceiling, run_schemas):
-    bookmark_key, older_bookmark_key = JOURNAL_BOOKMARK_KEYS['deals']
-    schema = write_journal_schema(run_schemas, 'deals', lambda: load_schema('deals'),
-                                  ["dealId"], [bookmark_key], catalog.get('stream_alias'))
-    params, v3_fields = get_deals_params(mdata)
-    records = []
-    for chunk in chunks(changes.upserted_ids, HYDRATION_BATCH_SIZE):
-        chunk_records = read_deals_by_id(chunk, params)
-        if v3_fields and chunk_records:
-            merge_responses(chunk_records, process_v3_deals_records(get_v3_deals(v3_fields, chunk_records)))
-        records.extend(chunk_records)
-    max_modified = emit_journal_records(
-        'deals', records, schema, mdata, catalog.get('stream_alias'),
-        lambda row: get_v1_modified_time(row['properties'], 'hs_lastmodifieddate'))
-    return advance_journal_bookmark(STATE, 'deals', bookmark_key, max_modified, ceiling,
-                                    older_bookmark_key=older_bookmark_key)
-
-def emit_journal_v3_stream(STATE, stream_id, catalog, mdata, changes, ceiling, run_schemas):
-    if stream_id == 'contacts':
-        url, params = get_url('contacts'), get_contacts_params(catalog, mdata)
-        from_type, load, stream_alias = 'contacts', lambda: load_schema('contacts'), catalog.get('stream_alias')
-    elif stream_id == 'tickets':
-        url, params = get_url('tickets'), get_tickets_params(catalog, mdata)
-        from_type, load, stream_alias = 'tickets', lambda: load_schema('tickets'), catalog.get('stream_alias')
-    else:
-        url = get_url("custom_objects", object_name=catalog["table_name"])
-        params = get_custom_object_params(catalog, mdata)
-        from_type = "p_{}".format(catalog["table_name"])
-        load, stream_alias = lambda: catalog.get('schema'), catalog.get('stream')
-
-    bookmark_key, = V3_BOOKMARK_KEYS
-    schema = write_journal_schema(run_schemas, stream_id, load, ["id"], [bookmark_key], catalog.get('stream_alias'))
-    records = read_v3_records_by_id(url, from_type, params, changes.upserted_ids, False, mdata, schema)
-    if stream_id == 'tickets':
-        # Polling replicates deleted tickets as archived records, so read deleted ones too.
-        records += read_v3_records_by_id(url, from_type, params, changes.deleted_ids, True, mdata, schema)
-    max_modified = emit_journal_records(stream_id, records, schema, mdata, stream_alias,
-                                        lambda row: utils.strptime_to_utc(row[bookmark_key]))
-    return advance_journal_bookmark(STATE, stream_id, bookmark_key, max_modified, ceiling)
-
-def hydrate_and_emit(STATE, ctx, stream_id, changes, ceiling, run_schemas):
-    """
-    Read the changed records through the stream's own endpoints and emit them
-    whole. Deleted records are not emitted (except tickets), because polling
-    never returns them for these streams.
-    """
-    if not changes.upserted_ids and not (stream_id == 'tickets' and changes.deleted_ids):
-        return STATE
-    catalog = ctx.get_catalog_from_id(stream_id)
-    mdata = metadata.to_map(catalog.get('metadata'))
-    STATE = singer.set_currently_syncing(STATE, stream_id)
-    if stream_id == 'companies':
-        return emit_journal_companies(STATE, ctx, catalog, mdata, changes, ceiling, run_schemas)
-    if stream_id == 'deals':
-        return emit_journal_deals(STATE, catalog, mdata, changes, ceiling, run_schemas)
-    return emit_journal_v3_stream(STATE, stream_id, catalog, mdata, changes, ceiling, run_schemas)
-
-def make_journal_stream(stream, ctx, custom_objects, run_schemas):
-    stream_id = stream.tap_stream_id
-
-    def poll(STATE):
-        try:
-            return run_stream_sync(STATE, ctx, stream, custom_objects)
-        except SourceUnavailableException as ex:
-            raise webhooks_journal.StreamUnavailableException(sanitize_error_message(ex)) from ex
-
-    def emit(STATE, changes, ceiling):
-        try:
-            return hydrate_and_emit(STATE, ctx, stream_id, changes, ceiling, run_schemas)
-        except SourceUnavailableException as ex:
-            raise webhooks_journal.StreamUnavailableException(sanitize_error_message(ex)) from ex
-
-    object_type_id = JOURNAL_OBJECT_TYPE_IDS.get(stream_id) or CUSTOM_OBJECT_TYPE_IDS[stream_id]
-    return webhooks_journal.JournalStream(stream_id, object_type_id, poll, emit,
-                                          JOURNAL_BOOKMARK_KEYS.get(stream_id, V3_BOOKMARK_KEYS),
-                                          get_journal_associated_object_type_ids(stream_id, ctx))
-
-def get_emitted_association_names(stream_id, catalog, mdata):
-    """The association types, as the stream requests them, whose associations polling emits."""
-    if stream_id == 'deals':
-        schema = load_schema_file('deals')
-        if not get_deals_params(mdata)[0]['includeAssociations']:
-            return []
-        keys = schema['properties'].get('associations', {}).get('properties') or {}
-        # A deal read by id returns every list, and the Transformer keeps the schema's.
-        return list(keys) if keys else None
-    if stream_id in ('contacts', 'tickets'):
-        schema, requested = load_schema_file(stream_id), V3_REQUESTED_ASSOCIATIONS[stream_id]
-    else:
-        schema, requested = catalog.get('schema') or {}, V3_REQUESTED_ASSOCIATIONS['custom_objects']
-    if 'associations' not in schema.get('properties', {}):
-        return []
-    return get_emitted_association_types([name for name in requested.split(',') if name], schema)
-
-def get_journal_associated_object_type_ids(stream_id, ctx):
-    """
-    The object types whose association changes alter the records the stream emits:
-    () when it emits no associations, or None when a type it emits has no known id.
-    """
-    if stream_id == 'companies':
-        # Companies carry no associations, but contacts_by_company is emitted with them.
-        return ("0-1",) if CONTACTS_BY_COMPANY in ctx.selected_stream_ids else ()
-    catalog = ctx.get_catalog_from_id(stream_id)
-    mdata = metadata.to_map(catalog.get('metadata'))
-    if not is_field_emitted(mdata, 'associations'):
-        return ()
-    names = get_emitted_association_names(stream_id, catalog, mdata)
-    if names is None:
-        return None
-    by_name = DEAL_ASSOCIATION_OBJECT_TYPE_IDS if stream_id == 'deals' else ASSOCIATION_OBJECT_TYPE_IDS
-    object_type_ids = [by_name.get(name) for name in names]
-    if None in object_type_ids:
-        LOGGER.info("Webhooks Journal: %s emits associations of a type without a known object "
-                    "type id, so it subscribes to association changes of every type", stream_id)
-        return None
-    return tuple(sorted(set(object_type_ids)))
-
-def get_journal_stream_ids_by_type():
-    """Every stream that can be read from the journal, by object type id."""
-    stream_ids = {object_type_id: stream_id for stream_id, object_type_id in JOURNAL_OBJECT_TYPE_IDS.items()}
-    stream_ids.update({object_type_id: stream_id for stream_id, object_type_id in CUSTOM_OBJECT_TYPE_IDS.items()
-                       if object_type_id})
-    return stream_ids
-
 def get_token_portal_id():
     if CONFIG['token_expires'] is None:
         acquire_access_token_from_refresh_token()
     return TOKEN_PORTAL_ID
-
-def get_journal_client():
-    """A client for the journal, or (None, why it can't be used this run)."""
-    if CONFIG.get('api_key') or CONFIG.get('hapikey'):
-        return None, "it needs OAuth credentials, not an API key"
-    if not (CONFIG.get('client_id') and CONFIG.get('client_secret')):
-        return None, "client_id and client_secret are required"
-    # Only the token can say which portal the sync reads, so the journal is read for that one.
-    portal_id = get_token_portal_id()
-    if portal_id is None:
-        return None, "the OAuth token response did not include the portal id"
-    client = webhooks_journal.WebhooksJournalClient(
-        CONFIG['client_id'], CONFIG['client_secret'], portal_id, get_request_timeout(),
-        other_secrets=lambda: [CONFIG.get('access_token'), CONFIG.get('refresh_token')])
-    try:
-        client.check_available()
-    except webhooks_journal.JournalUnavailableException as ex:
-        return None, client.redact(ex)
-    return client, None
-
-def get_journal_streams(STATE, selected_streams, ctx, custom_objects):
-    """
-    The selected streams opted in to journal mode, and a client for the journal
-    when it is usable this run and there are journal streams, or subscriptions
-    in the state that may need deleting. Otherwise the client is None.
-    """
-    requested = webhooks_journal.parse_stream_list(CONFIG.get('webhooks_journal_streams'))
-    supported = set(JOURNAL_OBJECT_TYPE_IDS) | {stream_id for stream_id in custom_objects
-                                                if CUSTOM_OBJECT_TYPE_IDS.get(stream_id)}
-    unsupported = [stream_id for stream_id in requested if stream_id not in supported]
-    if unsupported:
-        LOGGER.warning("Webhooks Journal: %s can't be read from the journal and will be polled",
-                       ", ".join(unsupported))
-    streams = [stream for stream in selected_streams
-               if stream.tap_stream_id in requested and stream.tap_stream_id in supported]
-    if not streams and not webhooks_journal.has_subscriptions(STATE):
-        return [], None
-
-    client, reason = get_journal_client()
-    if reason:
-        if streams:
-            LOGGER.warning("Webhooks Journal mode is unavailable for this run, so %s will be polled: %s",
-                           ", ".join(stream.tap_stream_id for stream in streams), reason)
-        else:
-            LOGGER.warning("Webhooks Journal subscriptions this sync no longer uses can't be deleted "
-                           "this run: %s", reason)
-        return [], None
-
-    run_schemas = {}
-    ASSOCIATION_TYPE_NAMES.clear()
-    return [make_journal_stream(stream, ctx, custom_objects, run_schemas) for stream in streams], client
 
 def run_stream_sync(STATE, ctx, stream, custom_objects):
     LOGGER.info('Syncing %s', stream.tap_stream_id)
@@ -2125,8 +1672,7 @@ def sync_stream(STATE, ctx, stream, custom_objects):
     try:
         return run_stream_sync(STATE, ctx, stream, custom_objects)
     except SourceUnavailableException as ex:
-        error_message = str(ex).replace(CONFIG['access_token'] or CONFIG['api_key'], 10 * '*')
-        LOGGER.error(error_message)
+        LOGGER.error(sanitize_error_message(ex))
     return STATE
 
 def do_sync(STATE, catalog):
@@ -2144,11 +1690,14 @@ def do_sync(STATE, catalog):
     selected_streams = get_selected_streams(remaining_streams, ctx)
     LOGGER.info('Starting sync. Will sync these streams: %s',
                 [stream.tap_stream_id for stream in selected_streams])
-    journal_streams, journal_client = get_journal_streams(STATE, selected_streams, ctx, custom_objects)
+    # Imported here because it calls back into this module.
+    from tap_hubspot import journal_hydration # pylint: disable=import-outside-toplevel
+    journal_streams, journal_client = journal_hydration.get_journal_streams(
+        STATE, selected_streams, ctx, custom_objects)
     journal_stream_ids = {stream.tap_stream_id for stream in journal_streams}
     if journal_client:
         STATE = webhooks_journal.delete_unused_subscriptions(
-            STATE, journal_client, journal_streams, get_journal_stream_ids_by_type())
+            STATE, journal_client, journal_streams, journal_hydration.get_journal_stream_ids_by_type(custom_objects))
     journal_synced = False
     for stream in selected_streams:
         if stream.parent_tap_stream_id:

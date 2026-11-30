@@ -13,7 +13,8 @@ import singer
 from singer import metadata
 
 import tap_hubspot
-from tap_hubspot import webhooks_journal
+from tap_hubspot import journal_hydration, webhooks_journal
+from tap_hubspot.journal_hydration import JournalRun
 from tap_hubspot.webhooks_journal import JournalStream, ObjectChanges
 
 
@@ -1116,10 +1117,9 @@ class JournalConfigTestCase(unittest.TestCase):
                                    "start_date": "2020-01-01T00:00:00Z",
                                    "webhooks_journal_streams": "contacts,deals"})
 
-        for patcher in (patch.object(tap_hubspot, "TOKEN_PORTAL_ID", 123),
-                        patch.dict(tap_hubspot.ASSOCIATION_TYPE_NAMES, clear=True)):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(tap_hubspot, "TOKEN_PORTAL_ID", 123)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         tap_hubspot.CONFIG.clear()
@@ -1144,57 +1144,62 @@ class TestGetJournalStreams(JournalConfigTestCase):
 
     def test_opted_in_selected_streams_get_journal_streams(self, _check):
         selected = [stream("contacts"), stream("owners"), stream("deals")]
-        streams, client = tap_hubspot.get_journal_streams({}, selected, self.ctx(), [])
+        streams, client = journal_hydration.get_journal_streams({}, selected, self.ctx(), {})
         self.assertEqual([(s.tap_stream_id, s.object_type_id) for s in streams],
                          [("contacts", "0-1"), ("deals", "0-3")])
         self.assertEqual(client.portal_id, 123)
 
     def test_off_when_not_configured(self, check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = None
-        self.assertEqual(tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), []), ([], None))
+        self.assertEqual(journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {}), ([], None))
         check.assert_not_called()
 
     def test_unsupported_streams_are_polled_with_a_warning(self, _check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = ["owners"]
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
-            result = tap_hubspot.get_journal_streams({}, [stream("owners")], self.ctx(), [])
+            result = journal_hydration.get_journal_streams({}, [stream("owners")], self.ctx(), {})
         self.assertEqual(result, ([], None))
 
-    def test_association_type_names_are_read_again_each_sync(self, _check):
-        tap_hubspot.ASSOCIATION_TYPE_NAMES[("contacts", "companies")] = {"1": "contact_to_company"}
-        tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
-        self.assertEqual(tap_hubspot.ASSOCIATION_TYPE_NAMES, {})
+    def test_each_sync_shares_one_new_run_across_its_streams(self, _check):
+        with patch.object(journal_hydration, "make_journal_stream",
+                          wraps=journal_hydration.make_journal_stream) as make:
+            for _ in range(2):
+                journal_hydration.get_journal_streams({}, [stream("contacts"), stream("deals")], self.ctx(), {})
+        runs = [call.args[3] for call in make.call_args_list]
+        self.assertIs(runs[0], runs[1])
+        self.assertIs(runs[2], runs[3])
+        self.assertIsNot(runs[0], runs[2])
+        self.assertEqual(runs[2], JournalRun())
 
     def test_custom_objects_use_the_object_type_id_from_the_schemas_response(self, _check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = ["cars"]
-        with patch.dict(tap_hubspot.CUSTOM_OBJECT_TYPE_IDS, {"cars": "2-555"}):
-            streams, _ = tap_hubspot.get_journal_streams({}, [stream("cars")], self.ctx(), ["cars"])
+        streams, _ = journal_hydration.get_journal_streams({}, [stream("cars")], self.ctx(), {"cars": "2-555"})
         self.assertEqual(streams[0].object_type_id, "2-555")
 
     def test_falls_back_to_polling_without_client_credentials(self, check):
         tap_hubspot.CONFIG["client_secret"] = None
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
-            result = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+            result = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         self.assertEqual(result, ([], None))
         check.assert_not_called()
 
     def test_falls_back_to_polling_with_api_key_auth(self, check):
         tap_hubspot.CONFIG["api_key"] = "pat-123"
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
-            result = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+            result = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         self.assertEqual(result, ([], None))
         check.assert_not_called()
 
     def test_falls_back_to_polling_when_the_token_request_fails(self, check):
         check.side_effect = webhooks_journal.JournalUnavailableException("HTTP 401 BAD_CLIENT_ID")
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
-            result = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+            result = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         self.assertEqual(result, ([], None))
         self.assertIn("BAD_CLIENT_ID", "".join(logs.output))
 
 
 @patch("singer.write_state")
-@patch("tap_hubspot.generate_custom_streams", return_value=[])
+@patch("tap_hubspot.generate_custom_streams", return_value={})
 @patch("tap_hubspot.webhooks_journal.sync", side_effect=lambda state, client, streams: state)
 @patch("tap_hubspot.webhooks_journal.WebhooksJournalClient.check_available")
 class TestDoSyncWiring(JournalConfigTestCase):
@@ -1378,7 +1383,7 @@ class FakeBatchApi:
         for to_type in params["associations"].split(","):
             listed = self.associations.get(to_type, {}).get(object_id)
             if listed:
-                associations[tap_hubspot.ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)] = copy.deepcopy(listed)
+                associations[journal_hydration.ASSOCIATION_RESPONSE_KEYS.get(to_type, to_type)] = copy.deepcopy(listed)
         return response(200, {"id": object_id, "properties": {}, **({"associations": associations} if associations else {})})
 
     def association_calls(self):
@@ -1442,8 +1447,8 @@ class TestHydration(JournalConfigTestCase):
 
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
-                                         ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
+                                         ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(records_written(write_record), polled)
         by_id = {record["id"]: record for _, record in polled}
@@ -1472,8 +1477,8 @@ class TestHydration(JournalConfigTestCase):
         api = FakeBatchApi(rows, {"contact": {"201": rows[0]["associations"]["contacts"]},
                                   "company": {"201": rows[0]["associations"]["companies"]}})
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
-                                         ObjectChanges(["201", "202"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
+                                         ObjectChanges(["201", "202"], []), utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(records_written(write_record), polled)
         self.assertEqual(api.association_calls(),
@@ -1483,9 +1488,10 @@ class TestHydration(JournalConfigTestCase):
     def test_custom_objects_read_associations_from_the_qualified_type(self, _load, _wr, _ws, _wst):
         schema = schema_with_association_keys(shared_association_keys("shared/custom_objects"))
         api = FakeBatchApi([contact("301")], {"contacts": {"301": assoc(("5", "car_to_contact"))}})
-        with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("cars", schema=schema)), "cars",
-                                         ObjectChanges(["301"], []), utc(2026, 11, 2), {})
+        cars = tap_hubspot.Stream("cars", tap_hubspot.sync_custom_object_records, ["id"], "updatedAt", "INCREMENTAL")
+        with api.patched(), patch("tap_hubspot.STREAMS", tap_hubspot.STREAMS + [cars]):
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("cars", schema=schema)), "cars",
+                                         ObjectChanges(["301"], []), utc(2026, 11, 2), JournalRun())
         self.assertEqual(api.calls[0][0], tap_hubspot.get_url("custom_objects", object_name="cars") + "/batch/read")
         # The custom object schema has no key for the list endpoint's conversations key, so
         # polling never emits those, and a record with other associations doesn't need them read.
@@ -1496,8 +1502,8 @@ class TestHydration(JournalConfigTestCase):
 
     def hydrate_tickets(self, api, ids, write_record):
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
-                                         ObjectChanges(ids, []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
+                                         ObjectChanges(ids, []), utc(2026, 11, 2), JournalRun())
         return {record["id"]: record for _, record in records_written(write_record)}
 
     def test_every_association_type_is_kept_in_the_list_endpoints_order(self, _load, write_record, _ws, _wst):
@@ -1525,11 +1531,11 @@ class TestHydration(JournalConfigTestCase):
         ids = [str(i) for i in range(150)]
         companies = {object_id: assoc(("7", "ticket_to_company")) for object_id in ids}
         api = FakeBatchApi([contact(object_id) for object_id in ids], {"company": companies})
-        catalog, run_schemas = v3_catalog("tickets"), {}
+        catalog, run = v3_catalog("tickets"), JournalRun()
         with api.patched():
             for _ in range(2):
-                tap_hubspot.hydrate_and_emit({}, self.ctx(catalog), "tickets", ObjectChanges(ids, []),
-                                             utc(2026, 11, 2), run_schemas)
+                journal_hydration.hydrate_and_emit({}, self.ctx(catalog), "tickets", ObjectChanges(ids, []),
+                                             utc(2026, 11, 2), run)
         # Two chunks of ids, twice: four batch reads of company associations, one types read.
         self.assertEqual(api.association_calls().count(
             tap_hubspot.get_url("associations_batch_read", from_type="tickets", to_type="company")), 4)
@@ -1624,8 +1630,8 @@ class TestHydration(JournalConfigTestCase):
 
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(catalog), "contacts",
-                                         ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(catalog), "contacts",
+                                         ObjectChanges(["101", "102", "103"], []), utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(records_written(write_record), polled)
         # Polling emits an empty associations object for 103, whose only associations are
@@ -1645,16 +1651,16 @@ class TestHydration(JournalConfigTestCase):
         load.side_effect = lambda stream_id: copy.deepcopy(schema)
         api = FakeBatchApi(CONTACT_ROWS[:1], CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", schema=schema)), "contacts",
-                                         ObjectChanges(["101"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", schema=schema)), "contacts",
+                                         ObjectChanges(["101"], []), utc(2026, 11, 2), JournalRun())
         self.assertEqual([url.split("/")[-3] for url in api.association_calls()], ["tickets", "deals"])
 
     def test_batches_100_ids_and_skips_associations_when_not_emitted(self, _load, write_record, _ws, _wst):
         ids = [str(i) for i in range(150)]
         api = FakeBatchApi([contact(i) for i in ids], CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", associations_selected=False)),
-                                         "contacts", ObjectChanges(ids, []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts", associations_selected=False)),
+                                         "contacts", ObjectChanges(ids, []), utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(len(api.calls), 2)
         url, body, params = api.calls[0]
@@ -1666,23 +1672,23 @@ class TestHydration(JournalConfigTestCase):
     def test_ids_missing_from_the_batch_read_are_skipped(self, _load, write_record, _ws, _wst):
         api = FakeBatchApi([CONTACT_ROWS[0]], CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
-                                         ObjectChanges(["999", "101"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
+                                         ObjectChanges(["999", "101"], []), utc(2026, 11, 2), JournalRun())
         self.assertEqual([record["id"] for _, record in records_written(write_record)], ["101"])
         self.assertTrue(all(call[1] == {"inputs": [{"id": "101"}]} for call in api.calls[1:]))
 
     def test_nothing_is_read_when_no_ids_were_found(self, _load, write_record, _ws, _wst):
         api = FakeBatchApi([], CONTACT_ASSOCIATIONS)
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
-                                         ObjectChanges(["999"], []), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
+                                         ObjectChanges(["999"], []), utc(2026, 11, 2), JournalRun())
         self.assertEqual(len(api.calls), 1)
         write_record.assert_not_called()
 
     def test_deleted_contacts_are_not_read_or_emitted(self, _load, write_record, _ws, _wst):
         with patch("tap_hubspot.post_search_endpoint") as batch_read:
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
-                                         ObjectChanges([], ["101"]), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("contacts")), "contacts",
+                                         ObjectChanges([], ["101"]), utc(2026, 11, 2), JournalRun())
         batch_read.assert_not_called()
         write_record.assert_not_called()
 
@@ -1690,8 +1696,8 @@ class TestHydration(JournalConfigTestCase):
         archived = dict(contact("101"), archived=True)
         api = FakeBatchApi([archived], {})
         with api.patched():
-            tap_hubspot.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
-                                         ObjectChanges([], ["101"]), utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit({}, self.ctx(v3_catalog("tickets")), "tickets",
+                                         ObjectChanges([], ["101"]), utc(2026, 11, 2), JournalRun())
         url, _, params = api.calls[0]
         self.assertEqual(url, tap_hubspot.get_url("tickets") + "/batch/read")
         self.assertEqual(params, {"archived": True})
@@ -1703,8 +1709,8 @@ class TestHydration(JournalConfigTestCase):
 
         def hydrate(state, row, ceiling):
             with FakeBatchApi([row], {}).patched():
-                return tap_hubspot.hydrate_and_emit(state, ctx, "contacts", ObjectChanges([row["id"]], []),
-                                                    ceiling, {})
+                return journal_hydration.hydrate_and_emit(state, ctx, "contacts", ObjectChanges([row["id"]], []),
+                                                    ceiling, JournalRun())
 
         state = hydrate(state, contact("101"), utc(2026, 11, 2))
         self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"], "2026-11-01T10:00:00.000000Z")
@@ -1727,18 +1733,18 @@ class TestHydration(JournalConfigTestCase):
 
     def test_schema_is_written_once_per_run(self, load, _wr, write_schema, _wst):
         ctx = self.ctx(v3_catalog("contacts"))
-        run_schemas = {}
+        run = JournalRun()
         for _ in range(2):
             with FakeBatchApi([contact("101")], {}).patched():
-                tap_hubspot.hydrate_and_emit({}, ctx, "contacts", ObjectChanges(["101"], []),
-                                             utc(2026, 11, 2), run_schemas)
+                journal_hydration.hydrate_and_emit({}, ctx, "contacts", ObjectChanges(["101"], []),
+                                             utc(2026, 11, 2), run)
         write_schema.assert_called_once()
         args = write_schema.call_args.args
         self.assertEqual((args[0],) + args[2:], ("contacts", ["id"], ["updatedAt"], None))
         load.assert_called_once_with("contacts")
 
     def journal_emit(self, stream_id, api, ids):
-        journal_stream = tap_hubspot.make_journal_stream(stream(stream_id), self.ctx(v3_catalog(stream_id)), [], {})
+        journal_stream = journal_hydration.make_journal_stream(stream(stream_id), self.ctx(v3_catalog(stream_id)), {}, JournalRun())
         with api.patched():
             return journal_stream.emit({}, ObjectChanges(ids, []), utc(2026, 11, 2))
 
@@ -1766,7 +1772,7 @@ class TestHydration(JournalConfigTestCase):
             self, _sleep, _load, write_record, _ws, _wst):
         error = {"status": "error", "category": "INTERNAL_ERROR", "context": {"ids": ["101"]}}
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"objects": [error]})
-        with self.assertRaises(tap_hubspot.BatchReadError):
+        with self.assertRaises(journal_hydration.BatchReadError):
             self.journal_emit("contacts", api, ["101", "999"])
         self.assertEqual(len(api.calls), 5)
         write_record.assert_not_called()
@@ -1775,7 +1781,7 @@ class TestHydration(JournalConfigTestCase):
     def test_association_batch_read_error_other_than_not_found_is_raised(self, _sleep, _load, write_record, _ws, _wst):
         error = {"status": "error", "category": "RATE_LIMITS", "context": {"fromObjectId": ["101"]}}
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"companies": [error]})
-        with self.assertRaises(tap_hubspot.BatchReadError):
+        with self.assertRaises(journal_hydration.BatchReadError):
             self.journal_emit("contacts", api, ["101"])
         write_record.assert_not_called()
 
@@ -1785,10 +1791,10 @@ class TestHydration(JournalConfigTestCase):
         api = FakeBatchApi(CONTACT_ROWS, CONTACT_ASSOCIATIONS, extra_errors={"objects": [error]})
         client = FakeClient([], pages=[[entry(off("o1"), "u1")]], synced=["0-1"])
         client.files = {"u1": {"journalEvents": [event("UPDATE", 101)]}}
-        journal_stream = tap_hubspot.make_journal_stream(stream("contacts"), self.ctx(v3_catalog("contacts")), [], {})
+        journal_stream = journal_hydration.make_journal_stream(stream("contacts"), self.ctx(v3_catalog("contacts")), {}, JournalRun())
         state = journal_state(backfilled=["contacts"])
 
-        with api.patched(), self.assertRaises(tap_hubspot.BatchReadError):
+        with api.patched(), self.assertRaises(journal_hydration.BatchReadError):
             webhooks_journal.sync(state, client, [journal_stream])
         self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
         self.assertEqual(backfilled(state), ["contacts"])
@@ -1850,8 +1856,8 @@ class TestDealHydration(JournalConfigTestCase):
 
         with patch("tap_hubspot.request", return_value=response(200, copy.deepcopy(DEAL_ROW))) as by_id, \
              patch("tap_hubspot.post_search_endpoint", return_value=v3) as v3_read:
-            tap_hubspot.hydrate_and_emit(copy.deepcopy(state), ctx, "deals", ObjectChanges(["55"], []),
-                                         utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit(copy.deepcopy(state), ctx, "deals", ObjectChanges(["55"], []),
+                                         utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(records_written(write_record), polled)
         self.assertEqual(polled[0][1]["properties"]["hs_v2_date_entered_closedwon"],
@@ -1884,8 +1890,8 @@ class TestDealHydration(JournalConfigTestCase):
 
         by_id_row = dict(copy.deepcopy(DEAL_ROW), associations={"associatedVids": [1, 2]})
         with patch("tap_hubspot.request", return_value=response(200, by_id_row)) as by_id:
-            tap_hubspot.hydrate_and_emit(copy.deepcopy(state), ctx, "deals", ObjectChanges(["55"], []),
-                                         utc(2026, 11, 2), {})
+            journal_hydration.hydrate_and_emit(copy.deepcopy(state), ctx, "deals", ObjectChanges(["55"], []),
+                                         utc(2026, 11, 2), JournalRun())
 
         self.assertEqual(records_written(write_record), polled)
         del polled_params["limit"]
@@ -1899,7 +1905,7 @@ class TestDealHydration(JournalConfigTestCase):
                                     "metadata": {"inclusion": "available", "selected": True}})
         row = dict(copy.deepcopy(DEAL_ROW), associations={"associatedVids": [1]})
         with patch("tap_hubspot.request", return_value=response(200, row)) as by_id:
-            records = tap_hubspot.read_deals_by_id(["55"], tap_hubspot.get_deals_params(
+            records = journal_hydration.read_deals_by_id(["55"], tap_hubspot.get_deals_params(
                 metadata.to_map(catalog["metadata"]))[0])
         self.assertEqual(records[0]["associations"], {"associatedVids": [1]})
         self.assertEqual(set(records[0]["properties"]), {"dealname", "hs_lastmodifieddate"})
@@ -1927,8 +1933,8 @@ class TestCompanyHydration(JournalConfigTestCase):
         with patch("tap_hubspot.request", side_effect=[response(200, company), None]) as by_id, \
              patch("tap_hubspot._sync_contacts_by_company_batch_read",
                    side_effect=lambda state, ctx, ids: state) as contacts_by_company:
-            state = tap_hubspot.hydrate_and_emit({}, ctx, "companies", ObjectChanges(["9", "10"], []),
-                                                 utc(2026, 12, 1), {})
+            state = journal_hydration.hydrate_and_emit({}, ctx, "companies", ObjectChanges(["9", "10"], []),
+                                                 utc(2026, 12, 1), JournalRun())
 
         self.assertEqual(by_id.call_args_list[0].args[0], tap_hubspot.get_url("companies_detail", company_id="9"))
         self.assertEqual(records_written(write_record), [("companies", {"companyId": 9})])
@@ -2718,7 +2724,7 @@ class TestRecordIdsInUrlPaths(unittest.TestCase):
 
     def test_record_id_read_by_id_is_percent_encoded(self):
         with patch("tap_hubspot.request", return_value=None) as by_id:
-            tap_hubspot.read_v1_records_by_id("deals_detail", "deal_id", ["5/../6?x"])
+            journal_hydration.read_v1_records_by_id("deals_detail", "deal_id", ["5/../6?x"])
         self.assertEqual(by_id.call_args.args[0], tap_hubspot.get_url("deals_detail", deal_id="5%2F..%2F6%3Fx"))
 
 
@@ -2732,7 +2738,7 @@ class TestJournalPortalAndBookmarks(JournalConfigTestCase):
         tap_hubspot.CONFIG["portal_id"] = 123
         with patch.object(tap_hubspot, "TOKEN_PORTAL_ID", None), \
              self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
-            result = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+            result = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         self.assertEqual(result, ([], None))
         self.assertIn("portal id", "".join(logs.output))
         check.assert_not_called()
@@ -2745,7 +2751,7 @@ class TestJournalPortalAndBookmarks(JournalConfigTestCase):
 
         with patch.object(tap_hubspot, "TOKEN_PORTAL_ID", None), \
              patch("tap_hubspot.acquire_access_token_from_refresh_token", side_effect=refresh) as acquire:
-            _, client = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+            _, client = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         acquire.assert_called_once()
         self.assertEqual(client.portal_id, 456)
 
@@ -2758,14 +2764,13 @@ class TestJournalPortalAndBookmarks(JournalConfigTestCase):
                 self.assertIsNone(tap_hubspot.TOKEN_PORTAL_ID)
 
     def test_journal_client_redacts_the_crm_tokens(self, _check):
-        _, client = tap_hubspot.get_journal_streams({}, [stream("contacts")], self.ctx(), [])
+        _, client = journal_hydration.get_journal_streams({}, [stream("contacts")], self.ctx(), {})
         self.assertEqual(client.redact("oauth-token oauth-refresh-token secret"), "********** ********** **********")
 
     def test_journal_streams_carry_the_keys_polling_reads_their_bookmarks_from(self, _check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts,companies,deals,cars"
         selected = [stream("contacts"), stream("companies"), stream("deals"), stream("cars")]
-        with patch.dict(tap_hubspot.CUSTOM_OBJECT_TYPE_IDS, {"cars": "2-555"}):
-            streams, _ = tap_hubspot.get_journal_streams({}, selected, self.ctx(), ["cars"])
+        streams, _ = journal_hydration.get_journal_streams({}, selected, self.ctx(), {"cars": "2-555"})
         self.assertEqual({s.tap_stream_id: s.bookmark_keys for s in streams},
                          {"contacts": ("updatedAt",), "cars": ("updatedAt",),
                           "companies": ("property_hs_lastmodifieddate", "hs_lastmodifieddate"),
@@ -2778,7 +2783,7 @@ def steady_server_subscription(_client, subscription_id):
 
 
 @patch("singer.write_state")
-@patch("tap_hubspot.generate_custom_streams", return_value=[])
+@patch("tap_hubspot.generate_custom_streams", return_value={})
 @patch("tap_hubspot.webhooks_journal.sync", side_effect=lambda state, client, streams: state)
 @patch("tap_hubspot.webhooks_journal.WebhooksJournalClient.get_subscription", new=steady_server_subscription)
 @patch("tap_hubspot.webhooks_journal.WebhooksJournalClient.delete_subscription")
@@ -3266,7 +3271,7 @@ class TestJournalAssociatedObjectTypes(unittest.TestCase):
     def associated(self, stream_id, catalog=None, selected=()):
         catalog = catalog or v3_catalog(stream_id)
         ctx = tap_hubspot.Context({"streams": [catalog] + [v3_catalog(other) for other in selected]})
-        return tap_hubspot.get_journal_associated_object_type_ids(stream_id, ctx)
+        return journal_hydration.get_journal_associated_object_type_ids(stream_id, ctx)
 
     def test_contacts_follow_the_tickets_and_deals_they_emit(self):
         # The contacts schema has no companies key, so polling never emits those.
@@ -3313,8 +3318,8 @@ class TestJournalStreamAssociatedTypes(JournalConfigTestCase):
 
     def test_journal_streams_carry_their_associated_types(self, _check):
         tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts,companies"
-        streams, _ = tap_hubspot.get_journal_streams({}, [stream("contacts"), stream("companies")],
-                                                     journal_ctx(), [])
+        streams, _ = journal_hydration.get_journal_streams({}, [stream("contacts"), stream("companies")],
+                                                           journal_ctx(), {})
         self.assertEqual({s.tap_stream_id: s.associated_object_type_ids for s in streams},
                          {"contacts": ("0-3", "0-5"), "companies": ()})
 

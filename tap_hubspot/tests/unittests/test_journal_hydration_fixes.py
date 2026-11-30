@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import tap_hubspot
+from tap_hubspot import journal_hydration
 
 
 def response(status_code, body=None):
@@ -58,6 +59,44 @@ class TestCompaniesPollTwiceInOneRun(ConfigTestCase):
 
         self.assertEqual([params.get("offset") for params in listed_params], [None, 5, None, 5])
         self.assertNotIn("offset", tap_hubspot.default_company_params)
+
+
+class TestJournalSpecs(unittest.TestCase):
+
+    def test_each_spec_bookmarks_the_key_polling_replicates_by(self):
+        replication_keys = {stream.tap_stream_id: stream.replication_key for stream in tap_hubspot.STREAMS}
+        for stream_id, spec in journal_hydration.JOURNAL_SPECS.items():
+            with self.subTest(stream_id=stream_id):
+                self.assertEqual(spec.bookmark_keys[0], replication_keys[stream_id])
+        self.assertEqual(journal_hydration.CUSTOM_OBJECT_SPEC.bookmark_keys[0], "updatedAt")
+
+    def test_unknown_streams_are_read_as_custom_objects(self):
+        self.assertIs(journal_hydration.get_spec("cars"), journal_hydration.CUSTOM_OBJECT_SPEC)
+
+
+class TestCustomObjectTypeIds(unittest.TestCase):
+
+    @patch("tap_hubspot.gen_request_custom_objects", return_value=[
+        {"name": "cars", "objectTypeId": "2-555"}, {"name": "contacts", "objectTypeId": "2-9"}])
+    def test_sync_mode_returns_each_custom_object_stream_with_its_object_type_id(self, _schemas):
+        catalog = {"streams": [selected_catalog("cars"), selected_catalog("custom_object_contacts")]}
+        with patch("tap_hubspot.STREAMS", list(tap_hubspot.STREAMS)):
+            custom_objects = tap_hubspot.generate_custom_streams("SYNC", catalog)
+            self.assertIn("cars", [stream.tap_stream_id for stream in tap_hubspot.STREAMS])
+        self.assertEqual(custom_objects, {"cars": "2-555", "custom_object_contacts": "2-9"})
+        self.assertEqual(journal_hydration.get_journal_stream_ids_by_type(custom_objects)["2-555"], "cars")
+
+
+class TestPolledStreamErrors(ConfigTestCase):
+
+    @patch("singer.write_state")
+    def test_unavailable_stream_error_is_logged_without_credentials(self, _write_state):
+        sync = MagicMock(side_effect=tap_hubspot.SourceUnavailableException(b"oauth-token Bearer abc.def"))
+        stream = tap_hubspot.Stream("owners", sync, ["id"], "updatedAt", "INCREMENTAL")
+        with self.assertLogs(tap_hubspot.LOGGER, level="ERROR") as logs:
+            tap_hubspot.sync_stream({}, tap_hubspot.Context({"streams": []}), stream, {})
+        self.assertNotIn("oauth-token", "".join(logs.output))
+        self.assertNotIn("abc.def", "".join(logs.output))
 
 
 if __name__ == "__main__":
