@@ -596,14 +596,6 @@ def get_journal_associated_object_type_ids(stream_id, ctx):
     return get_spec(stream_id).associated_types(ctx, stream_id, catalog, mdata)
 
 
-def get_journal_stream_ids_by_type(custom_objects):
-    """Every stream that can be read from the journal, by object type id."""
-    stream_ids = {spec.object_type_id: stream_id for stream_id, spec in JOURNAL_SPECS.items()}
-    stream_ids.update({object_type_id: stream_id for stream_id, object_type_id in custom_objects.items()
-                       if object_type_id})
-    return stream_ids
-
-
 def get_journal_stream_ids(selected_streams, custom_objects):
     """The selected streams opted in to journal mode that can be read from the journal."""
     requested = webhooks_journal.parse_stream_list(tap.CONFIG.get('webhooks_journal_streams'))

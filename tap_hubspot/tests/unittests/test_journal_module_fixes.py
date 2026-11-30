@@ -8,7 +8,7 @@ import singer
 from tap_hubspot import webhooks_journal
 from tap_hubspot.webhooks_journal import JournalStream, ObjectChanges
 from tap_hubspot.tests.unittests.test_webhooks_journal import (
-    PENDING, S3_URL, TYPE_STREAMS, FakeClient, JournalSyncTestCase, association_event, backfilled, entry,
+    PENDING, S3_URL, FakeClient, JournalSyncTestCase, association_event, backfilled, entry,
     event, fake_stream, file_response, journal_state, off, response, steady_client, stored_association_ids,
     stored_ids)
 
@@ -29,7 +29,7 @@ class TestDeletingOnlyThisTapsSubscriptions(unittest.TestCase):
         log = client.log
         state = state or journal_state(backfilled=["contacts", "deals"], subscriptions={"0-1": 101, "0-3": 103})
         state = webhooks_journal.delete_unused_subscriptions(
-            state, client, [fake_stream(log, "contacts", "0-1")], TYPE_STREAMS)
+            state, client, [fake_stream(log, "contacts", "0-1")])
         return state
 
     def test_subscription_already_gone_is_forgotten_without_a_delete(self, _write_state):
@@ -37,7 +37,7 @@ class TestDeletingOnlyThisTapsSubscriptions(unittest.TestCase):
         state = self.delete_deals(FakeClient(log, synced=["0-1"]))
         self.assertEqual(log, [("read_subscription", 103)])
         self.assertEqual(stored_ids(state), {"0-1": 101})
-        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(backfilled(state), ["contacts", "deals"])
 
     def test_subscription_deleted_on_the_server_is_forgotten_without_a_delete(self, _write_state):
         log = []
@@ -70,7 +70,7 @@ class TestDeletingOnlyThisTapsSubscriptions(unittest.TestCase):
         state = journal_state(subscriptions={"0-1": 101}, association_subscriptions={"0-5": 205})
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
             state = webhooks_journal.delete_unused_subscriptions(
-                state, client, [fake_stream(log, "contacts", "0-1")], TYPE_STREAMS)
+                state, client, [fake_stream(log, "contacts", "0-1")])
         self.assertEqual(log, [("read_subscription", 205)])
         self.assertIn(205, client.subscriptions)
         self.assertEqual(stored_association_ids(state), {})
@@ -97,7 +97,7 @@ class TestDeletingOnlyThisTapsSubscriptions(unittest.TestCase):
         streams = [fake_stream(log, "contacts", "0-1")]
         with patch.object(webhooks_journal, "time", MagicMock()), \
              self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
-            state = webhooks_journal.delete_unused_subscriptions(state, client, streams, TYPE_STREAMS)
+            state = webhooks_journal.delete_unused_subscriptions(state, client, streams)
             state = webhooks_journal.sync(state, client, streams)
         self.assertEqual(sum("portal 999" in line for line in logs.output), 1)
         self.assertNotIn("delete_subscription", [item[0] for item in log])
@@ -369,10 +369,6 @@ class TestSubscriptionKinds(unittest.TestCase):
         drifted = dict(webhooks_journal.ASSOCIATION_SUBSCRIPTIONS.body(stream, 123),
                        associatedObjectTypeIds=[{"id": "0-1"}])
         self.assertTrue(webhooks_journal.ASSOCIATION_SUBSCRIPTIONS.drifted(drifted, stream, 123))
-
-    def test_only_object_subscriptions_clear_the_baseline_poll_when_deleted(self):
-        self.assertTrue(webhooks_journal.OBJECT_SUBSCRIPTIONS.clears_baseline_on_delete)
-        self.assertFalse(webhooks_journal.ASSOCIATION_SUBSCRIPTIONS.clears_baseline_on_delete)
 
     @patch("time.sleep")
     def test_failed_write_is_a_journal_error_whatever_the_kind(self, _sleep):

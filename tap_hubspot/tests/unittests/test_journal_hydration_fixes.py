@@ -259,7 +259,6 @@ class TestCustomObjectTypeIds(unittest.TestCase):
             custom_objects = tap_hubspot.generate_custom_streams("SYNC", catalog)
             self.assertIn("cars", [stream.tap_stream_id for stream in tap_hubspot.STREAMS])
         self.assertEqual(custom_objects, {"cars": "2-555", "custom_object_contacts": "2-9"})
-        self.assertEqual(journal_hydration.get_journal_stream_ids_by_type(custom_objects)["2-555"], "cars")
 
 
 class TestPolledStreamErrors(ConfigTestCase):

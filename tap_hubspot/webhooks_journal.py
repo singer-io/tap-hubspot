@@ -757,9 +757,6 @@ class _SubscriptionKind:
     actions = ()
     # Settings that narrow which changes match; the tap never sets them.
     filter_fields = ("objectIds", "actionOverrides")
-    # Whether deleting it stops the stream's changes reaching the journal, so the
-    # stream needs a new baseline poll before it can read them from there again.
-    clears_baseline_on_delete = False
 
     def wanted(self, stream):  # pylint: disable=unused-argument
         return True
@@ -804,7 +801,6 @@ class _ObjectSubscriptions(_SubscriptionKind):
     subscription_type = OBJECT_SUBSCRIPTION_TYPE
     actions = OBJECT_ACTIONS
     filter_fields = ("properties",) + _SubscriptionKind.filter_fields
-    clears_baseline_on_delete = True
 
     def body(self, stream, portal_id):
         # No property filter means UPDATE events fire for a change to any property.
@@ -934,12 +930,16 @@ def _forget_or_delete(client, kind, object_type_id, stored):
     return True
 
 
-def delete_unused_subscriptions(STATE, client, streams, stream_ids_by_type):
+def delete_unused_subscriptions(STATE, client, streams):
     """
     Delete the stored subscriptions that this run's journal streams don't use, so
     the app stops recording those changes. Subscriptions stored for another portal
     are forgotten, never deleted. One that can't be deleted stays stored and is
     tried again next run; this never fails the sync.
+
+    Baseline marks are left to sync(): it clears those of streams it doesn't read
+    the journal for, and a stream that comes back finds its subscription gone and
+    writes it, which clears its mark.
     """
     had_journal_state = STATE_KEY in STATE
     journal_state = _validate_journal_state(STATE, client.portal_id)
@@ -953,10 +953,6 @@ def delete_unused_subscriptions(STATE, client, streams, stream_ids_by_type):
         in_use = {stream.object_type_id for stream in streams if kind.wanted(stream)}
         for object_type_id in [key for key in subscriptions if key not in in_use]:
             changed = True
-            stream_id = stream_ids_by_type.get(object_type_id)
-            if stream_id and kind.clears_baseline_on_delete:
-                # Its changes are no longer read, so it needs a baseline poll before it can rejoin.
-                _clear_baseline_polled(STATE, stream_id)
             if _forget_or_delete(client, kind, object_type_id, subscriptions[object_type_id]):
                 del subscriptions[object_type_id]
     if changed:

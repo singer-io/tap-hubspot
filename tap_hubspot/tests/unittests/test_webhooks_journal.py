@@ -1971,34 +1971,32 @@ class TestPortalIdFromToken(unittest.TestCase):
             tap_hubspot.CONFIG.update(saved)
 
 
-TYPE_STREAMS = {"0-1": "contacts", "0-2": "companies", "0-3": "deals", "0-5": "tickets"}
 
 
 @patch("singer.write_state")
 class TestDeleteUnusedSubscriptions(unittest.TestCase):
 
-    def test_subscriptions_of_types_not_read_from_the_journal_are_deleted_and_their_streams_unmarked(
-            self, write_state):
+    def test_subscriptions_of_types_not_read_from_the_journal_are_deleted(self, write_state):
         log = []
         client = steady_client(log)
         state = journal_state(backfilled=["contacts", "deals", "tickets"])
 
-        state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")], TYPE_STREAMS)
+        state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")])
 
         self.assertEqual(log, [("read_subscription", 103), ("delete_subscription", 103),
                                ("read_subscription", 105), ("delete_subscription", 105)])
         self.assertEqual(stored_ids(state), {"0-1": 101})
-        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(backfilled(state), ["contacts", "deals", "tickets"])
         self.assertEqual(set(client.subscriptions), {101})
         write_state.assert_called_once()
 
     def test_without_journal_streams_every_stored_subscription_is_deleted(self, _write_state):
         log = []
         state = webhooks_journal.delete_unused_subscriptions(
-            journal_state(backfilled=["contacts"]), steady_client(log), [], TYPE_STREAMS)
+            journal_state(backfilled=["contacts"]), steady_client(log), [])
         self.assertEqual([item[1] for item in log if item[0] == "delete_subscription"], [101, 103, 105])
         self.assertEqual(stored_ids(state), {})
-        self.assertEqual(backfilled(state), [])
+        self.assertEqual(backfilled(state), ["contacts"])
 
     def test_failed_delete_keeps_the_id_to_try_again_next_run_without_failing(self, _write_state):
         log = []
@@ -2007,15 +2005,15 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
         state = journal_state(backfilled=["contacts", "deals"])
 
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
-            state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")], TYPE_STREAMS)
+            state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")])
 
         self.assertIn("subscription 103", "\n".join(logs.output))
         self.assertEqual(stored_ids(state), {"0-1": 101, "0-3": 103})
-        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(backfilled(state), ["contacts", "deals"])
 
         del log[:]
         client.failing_deletes = set()
-        state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")], TYPE_STREAMS)
+        state = webhooks_journal.delete_unused_subscriptions(state, client, [fake_stream([], "contacts", "0-1")])
         self.assertEqual(log, [("read_subscription", 103), ("delete_subscription", 103)])
         self.assertEqual(stored_ids(state), {"0-1": 101})
 
@@ -2023,7 +2021,7 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
         log = []
         state = journal_state(subscriptions=None)
         state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-3": {"id": "1/../2"}}
-        state = webhooks_journal.delete_unused_subscriptions(state, steady_client(log), [fake_stream([], "contacts", "0-1")], TYPE_STREAMS)
+        state = webhooks_journal.delete_unused_subscriptions(state, steady_client(log), [fake_stream([], "contacts", "0-1")])
         self.assertEqual(log, [])
         self.assertEqual(stored_ids(state), {})
 
@@ -2032,17 +2030,43 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
             state = webhooks_journal.delete_unused_subscriptions(
                 journal_state(portal_id=999, backfilled=["contacts"]), steady_client(log),
-                [fake_stream([], "contacts", "0-1")], TYPE_STREAMS)
+                [fake_stream([], "contacts", "0-1")])
         self.assertEqual(log, [])
         self.assertIn("portal 999", "\n".join(logs.output))
         self.assertNotIn(webhooks_journal.STATE_KEY, state)
         self.assertEqual(backfilled(state), [])
         write_state.assert_called_once()
 
+    def test_stream_that_rejoins_after_its_subscription_was_deleted_gets_a_baseline_poll(self, _write_state):
+        log = []
+        client = steady_client(log)
+        state = journal_state(backfilled=["contacts", "deals"])
+        state = webhooks_journal.delete_unused_subscriptions(state, client, [])
+
+        del log[:]
+        with patch.object(webhooks_journal, "time", FakeTime()):
+            state = webhooks_journal.sync(state, client, [fake_stream(log, "deals", "0-3")])
+
+        self.assertEqual(log[:2], [("subscribe", "0-3"), ("poll", "deals")])
+        self.assertEqual(backfilled(state), ["deals"])
+
+    def test_stream_left_out_of_a_journal_sync_loses_its_mark_there(self, _write_state):
+        log = []
+        client = steady_client(log)
+        state = journal_state(backfilled=["contacts", "deals"])
+        streams = [fake_stream(log, "contacts", "0-1")]
+        state = webhooks_journal.delete_unused_subscriptions(state, client, streams)
+        self.assertEqual(backfilled(state), ["contacts", "deals"])
+
+        with patch.object(webhooks_journal, "time", FakeTime()):
+            state = webhooks_journal.sync(state, client, streams)
+
+        self.assertEqual(backfilled(state), ["contacts"])
+
     def test_state_without_subscriptions_is_left_alone(self, write_state):
         log = []
         for state in ({}, journal_state(subscriptions=None)):
-            webhooks_journal.delete_unused_subscriptions(state, steady_client(log), [], TYPE_STREAMS)
+            webhooks_journal.delete_unused_subscriptions(state, steady_client(log), [])
         self.assertEqual(log, [])
         write_state.assert_not_called()
 
@@ -2809,7 +2833,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
         check.assert_called_once()
         delete.assert_called_once_with(101)
         self.assertEqual(stored_ids(state), {})
-        self.assertEqual(backfilled(state), [])
+        self.assertEqual(backfilled(state), ["contacts"])
         journal_sync.assert_not_called()
         streams[0].sync.assert_called_once()
 
@@ -3168,20 +3192,20 @@ class TestDeleteUnusedAssociationSubscriptions(unittest.TestCase):
         client, state = self.client_and_state(log)
 
         state = webhooks_journal.delete_unused_subscriptions(
-            state, client, [fake_stream(log, "contacts", "0-1", associated=("0-5",))], TYPE_STREAMS)
+            state, client, [fake_stream(log, "contacts", "0-1", associated=("0-5",))])
 
         self.assertEqual(log, [("read_subscription", 105), ("delete_subscription", 105),
                                ("read_subscription", 205), ("delete_subscription", 205)])
         self.assertEqual(stored_ids(state), {"0-1": 101})
         self.assertEqual(stored_association_ids(state), {"0-1": 201})
-        self.assertEqual(backfilled(state), ["contacts"])
+        self.assertEqual(backfilled(state), ["contacts", "tickets"])
 
     def test_deselected_associations_delete_only_the_association_subscription(self, _write_state):
         log = []
         client, state = self.client_and_state(log)
         streams = [fake_stream(log, "contacts", "0-1"), ticket_stream(log)]
 
-        state = webhooks_journal.delete_unused_subscriptions(state, client, streams, TYPE_STREAMS)
+        state = webhooks_journal.delete_unused_subscriptions(state, client, streams)
 
         self.assertEqual(log, [("read_subscription", 201), ("delete_subscription", 201)])
         self.assertEqual(stored_ids(state), {"0-1": 101, "0-5": 105})
@@ -3194,7 +3218,7 @@ class TestDeleteUnusedAssociationSubscriptions(unittest.TestCase):
         client.failing_deletes = {201}
 
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING") as logs:
-            state = webhooks_journal.delete_unused_subscriptions(state, client, [], TYPE_STREAMS)
+            state = webhooks_journal.delete_unused_subscriptions(state, client, [])
 
         self.assertIn("association subscription 201", "\n".join(logs.output))
         self.assertEqual(stored_association_ids(state), {"0-1": 201})

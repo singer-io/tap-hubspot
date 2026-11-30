@@ -1704,8 +1704,7 @@ def do_sync(STATE, catalog):
         STATE, selected_streams, ctx, custom_objects)
     journal_stream_ids = {stream.tap_stream_id for stream in journal_streams}
     if journal_client:
-        STATE = webhooks_journal.delete_unused_subscriptions(
-            STATE, journal_client, journal_streams, journal_hydration.get_journal_stream_ids_by_type(custom_objects))
+        STATE = webhooks_journal.delete_unused_subscriptions(STATE, journal_client, journal_streams)
     journal_synced = False
     for stream in selected_streams:
         if stream.parent_tap_stream_id:
