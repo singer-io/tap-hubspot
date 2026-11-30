@@ -1422,9 +1422,9 @@ class FakeCrmServer:
         self.associations.setdefault((contact_id, to_type), []).append(to_id)
 
     def _row(self, contact_id, properties):
-        contact = self.contacts[contact_id]
-        return {"id": contact_id, "createdAt": "2026-01-01T00:00:00Z", "updatedAt": contact["updatedAt"],
-                "archived": False, "properties": {name: contact.get(name) for name in properties}}
+        record = self.contacts[contact_id]
+        return {"id": contact_id, "createdAt": "2026-01-01T00:00:00Z", "updatedAt": record["updatedAt"],
+                "archived": False, "properties": {name: record.get(name) for name in properties}}
 
     def _associated_ids(self, contact_id, to_type):
         return sorted(self.associations.get((contact_id, to_type), []), key=int)

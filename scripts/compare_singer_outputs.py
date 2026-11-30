@@ -3,7 +3,8 @@
 Compare the Singer output of a polling sync with the Singer output of a
 Webhooks Journal mode sync of the same data.
 
-    python scripts/compare_singer_outputs.py --polling-output polling.jsonl --journal-output journal.jsonl
+    python scripts/compare_singer_outputs.py \
+        --polling-output polling.jsonl --journal-output journal.jsonl
 
 Records are matched by the key_properties of their stream's SCHEMA message, so
 custom object streams are compared without being named. Every emission of a
@@ -52,20 +53,21 @@ def diff(polled, journaled, path="", keys=()):
     """Yield (path, polling value, journal value) for every difference."""
     if isinstance(polled, dict) and isinstance(journaled, dict):
         for key in sorted(set(polled) | set(journaled)):
-            child = "{}.{}".format(path, key) if path else key
+            child = f"{path}.{key}" if path else key
             if key not in journaled:
                 yield child, polled[key], "<missing>"
             elif key not in polled:
                 yield child, "<missing>", journaled[key]
             else:
                 yield from diff(polled[key], journaled[key], child, keys + (key,))
-    elif isinstance(polled, list) and isinstance(journaled, list) and keys and VERSION_LIST_KEY.search(keys[-1]):
+    elif (isinstance(polled, list) and isinstance(journaled, list) and keys
+          and VERSION_LIST_KEY.search(keys[-1])):
         polled_surplus, journaled_surplus = multiset_surplus(polled, journaled)
         if polled_surplus or journaled_surplus:
-            yield "{} (items on one side only)".format(path), polled_surplus, journaled_surplus
+            yield f"{path} (items on one side only)", polled_surplus, journaled_surplus
     elif isinstance(polled, list) and isinstance(journaled, list) and len(polled) == len(journaled):
         for index, (polled_item, journaled_item) in enumerate(zip(polled, journaled)):
-            yield from diff(polled_item, journaled_item, "{}[{}]".format(path, index), keys)
+            yield from diff(polled_item, journaled_item, f"{path}[{index}]", keys)
     elif polled != journaled:
         yield path, polled, journaled
 
@@ -102,7 +104,7 @@ class SingerOutput:
         elif message_type in ("SCHEMA", "RECORD"):
             stream = message.get("stream")
             if not isinstance(stream, str):
-                self._reject(line_number, "{} message without a stream".format(message_type))
+                self._reject(line_number, f"{message_type} message without a stream")
                 return
             if message_type == "SCHEMA":
                 key_properties = message.get("key_properties")
@@ -115,7 +117,7 @@ class SingerOutput:
             else:
                 self._reject(line_number, "RECORD message without a record object")
         else:
-            self._reject(line_number, "unknown message type {!r}".format(message_type))
+            self._reject(line_number, f"unknown message type {message_type!r}")
 
     def _reject(self, line_number, reason):
         self.unrecognized.append((self.label, line_number, reason))
@@ -125,9 +127,11 @@ class SingerOutput:
         keyed = {}
         for line_number, record in rows:
             if not key_properties:
-                self._reject(line_number, "record in stream {!r} whose SCHEMA has no key_properties".format(stream))
+                self._reject(line_number,
+                             f"record in stream {stream!r} whose SCHEMA has no key_properties")
             elif any(record.get(key) is None for key in key_properties):
-                self._reject(line_number, "record in stream {!r} without its key {}".format(stream, key_properties))
+                self._reject(line_number,
+                             f"record in stream {stream!r} without its key {key_properties}")
             else:
                 key = tuple(str(record[key]) for key in key_properties)
                 versions = keyed.setdefault(key, [])
@@ -137,13 +141,15 @@ class SingerOutput:
             self.emissions[stream] = keyed
 
     def changed_between_emissions(self, stream):
-        return {key: versions for key, versions in self.emissions[stream].items() if len(versions) > 1}
+        return {key: versions for key, versions in self.emissions[stream].items()
+                if len(versions) > 1}
 
 
 def listing(items):
     items = sorted(items)
     shown = ", ".join("/".join(item) for item in items[:LISTING_LIMIT])
-    return shown + (" ... and {} more".format(len(items) - LISTING_LIMIT) if len(items) > LISTING_LIMIT else "")
+    more = len(items) - LISTING_LIMIT
+    return shown + (f" ... and {more} more" if more > 0 else "")
 
 
 def key_differences(polled_versions, journaled_versions):
@@ -160,15 +166,16 @@ def key_differences(polled_versions, journaled_versions):
 def compare_stream(stream, polling, journal):
     problems = 0
     if polling.key_properties.get(stream) != journal.key_properties.get(stream):
-        print("{}: key_properties differ between outputs: polling={} journal={}".format(
-            stream, polling.key_properties.get(stream), journal.key_properties.get(stream)))
+        print(f"{stream}: key_properties differ between outputs: "
+              f"polling={polling.key_properties.get(stream)} "
+              f"journal={journal.key_properties.get(stream)}")
         problems += 1
     for output in (polling, journal):
         changing = output.changed_between_emissions(stream)
         if changing:
             problems += 1
-            print("{}: {} records emitted more than once with different contents in the {} output: {}".format(
-                stream, len(changing), output.label, listing(changing)))
+            print(f"{stream}: {len(changing)} records emitted more than once with different "
+                  f"contents in the {output.label} output: {listing(changing)}")
 
     polled, journaled = polling.emissions[stream], journal.emissions[stream]
     matched, differing = 0, []
@@ -179,18 +186,18 @@ def compare_stream(stream, polling, journal):
         else:
             matched += 1
     only_polling, only_journal = set(polled) - set(journaled), set(journaled) - set(polled)
-    print("{}: {} match, {} differ, {} only in polling, {} only in journal".format(
-        stream, matched, len(differing), len(only_polling), len(only_journal)))
+    print(f"{stream}: {matched} match, {len(differing)} differ, "
+          f"{len(only_polling)} only in polling, {len(only_journal)} only in journal")
     for key, differences in differing[:LISTING_LIMIT]:
-        print("  {} {}: {} differences".format(stream, "/".join(key), len(differences)))
+        print(f"  {stream} {'/'.join(key)}: {len(differences)} differences")
         for path, polled_value, journaled_value in differences:
-            print("    {}: polling={!r} journal={!r}".format(path, polled_value, journaled_value))
+            print(f"    {path}: polling={polled_value!r} journal={journaled_value!r}")
     if len(differing) > LISTING_LIMIT:
-        print("  ... and {} more differing records".format(len(differing) - LISTING_LIMIT))
+        print(f"  ... and {len(differing) - LISTING_LIMIT} more differing records")
     if only_polling:
-        print("    only in polling: {}".format(listing(only_polling)))
+        print(f"    only in polling: {listing(only_polling)}")
     if only_journal:
-        print("    only in journal: {}".format(listing(only_journal)))
+        print(f"    only in journal: {listing(only_journal)}")
     return problems + bool(differing or only_polling or only_journal)
 
 
@@ -202,29 +209,33 @@ def compare_outputs(polling_lines, journal_lines):
 
     for stream in sorted(set(polling.emissions) | set(journal.emissions)):
         if stream not in journal.emissions:
-            print("{}: only in the polling output ({} records)".format(stream, len(polling.emissions[stream])))
+            count = len(polling.emissions[stream])
+            print(f"{stream}: only in the polling output ({count} records)")
             problems += 1
         elif stream not in polling.emissions:
-            print("{}: only in the journal output ({} records)".format(stream, len(journal.emissions[stream])))
+            count = len(journal.emissions[stream])
+            print(f"{stream}: only in the journal output ({count} records)")
             problems += 1
         else:
             problems += compare_stream(stream, polling, journal)
 
-    unrecognized = sorted(polling.unrecognized + journal.unrecognized, key=lambda item: (item[0], item[1]))
-    print("unrecognized: {}".format(len(unrecognized)))
+    unrecognized = sorted(polling.unrecognized + journal.unrecognized,
+                          key=lambda item: (item[0], item[1]))
+    print(f"unrecognized: {len(unrecognized)}")
     for label, line_number, reason in unrecognized[:LISTING_LIMIT]:
-        print("    {} output line {}: {}".format(label, line_number, reason))
+        print(f"    {label} output line {line_number}: {reason}")
     if len(unrecognized) > LISTING_LIMIT:
-        print("    ... and {} more".format(len(unrecognized) - LISTING_LIMIT))
+        print(f"    ... and {len(unrecognized) - LISTING_LIMIT} more")
     for output in (polling, journal):
         if output.ignored:
-            print("ignored in {} output: {}".format(
-                output.label, ", ".join("{} x{}".format(kind, n) for kind, n in sorted(output.ignored.items()))))
+            counts = ", ".join(f"{kind} x{count}" for kind, count in sorted(output.ignored.items()))
+            print(f"ignored in {output.label} output: {counts}")
     return problems + bool(unrecognized)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--polling-output", required=True)
     parser.add_argument("--journal-output", required=True)
     args = parser.parse_args()
