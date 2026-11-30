@@ -3,11 +3,14 @@
 import contextlib
 import copy
 import datetime
+import io
 import json
 import unittest
+import urllib.parse
 from unittest.mock import MagicMock, patch
 
 import requests
+import singer
 from singer import metadata
 
 import tap_hubspot
@@ -1393,6 +1396,178 @@ class TestPolledStreamErrors(JournalConfigTestCase):
             tap_hubspot.sync_stream({}, tap_hubspot.Context({"streams": []}), stream, {})
         self.assertNotIn("oauth-token", "".join(logs.output))
         self.assertNotIn("abc.def", "".join(logs.output))
+
+
+class FakeCrmServer:
+    """
+    HubSpot's CRM HTTP endpoints over one set of contacts: the list endpoint
+    polling reads and the batch reads journal mode reads answer from the same
+    records, so both can be compared.
+    """
+    ASSOCIATION_TYPES = {"tickets": (16, "contact_to_ticket"), "deals": (4, "contact_to_deal"),
+                         "companies": (1, "contact_to_company")}
+
+    def __init__(self):
+        self.contacts = {}
+        # {(contact id, associated type): [associated ids]}
+        self.associations = {}
+        self.requests = []
+
+    def put_contact(self, contact_id, updated_at, email, **associations):
+        self.contacts[contact_id] = {"updatedAt": updated_at, "email": email}
+        for to_type, ids in associations.items():
+            self.associations[(contact_id, to_type)] = list(ids)
+
+    def associate(self, contact_id, to_type, to_id):
+        self.associations.setdefault((contact_id, to_type), []).append(to_id)
+
+    def _row(self, contact_id, properties):
+        contact = self.contacts[contact_id]
+        return {"id": contact_id, "createdAt": "2026-01-01T00:00:00Z", "updatedAt": contact["updatedAt"],
+                "archived": False, "properties": {name: contact.get(name) for name in properties}}
+
+    def _associated_ids(self, contact_id, to_type):
+        return sorted(self.associations.get((contact_id, to_type), []), key=int)
+
+    def _listed(self, contact_id, properties, to_types):
+        row = self._row(contact_id, properties)
+        associations = {}
+        for to_type in to_types:
+            ids = self._associated_ids(contact_id, to_type)
+            if ids:
+                name = self.ASSOCIATION_TYPES[to_type][1]
+                associations[to_type] = {"results": [{"id": to_id, "type": name} for to_id in ids]}
+        if associations:
+            row["associations"] = associations
+        return row
+
+    def send(self, prepared, **_kwargs):
+        url = urllib.parse.urlsplit(prepared.url)
+        params = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        self.requests.append(("GET", url.path))
+        if url.path == "/crm/v3/schemas":
+            return response(200, {"results": []})
+        if url.path == "/crm/v3/properties/contacts":
+            return response(200, {"results": [{"name": "email", "type": "string"}]})
+        if url.path == "/crm/v3/objects/contacts":
+            properties = params["properties"].split(",")
+            to_types = params["associations"].split(",")
+            return response(200, {"results": [self._listed(contact_id, properties, to_types)
+                                              for contact_id in sorted(self.contacts, key=int)]})
+        prefix = "/crm/v3/associations/contacts/"
+        if url.path.startswith(prefix) and url.path.endswith("/types"):
+            type_id, name = self.ASSOCIATION_TYPES[url.path[len(prefix):-len("/types")]]
+            return response(200, {"results": [{"id": type_id, "name": name}]})
+        raise AssertionError("unexpected GET " + url.path)
+
+    def post(self, url, **kwargs):
+        path = urllib.parse.urlsplit(url).path
+        body = kwargs["json"]
+        ids = [item["id"] for item in body["inputs"]]
+        self.requests.append(("POST", path))
+        if path == "/crm/v3/objects/contacts/batch/read":
+            return response(200, {"results": [self._row(contact_id, body["properties"])
+                                              for contact_id in ids if contact_id in self.contacts]})
+        prefix = "/crm/v4/associations/contacts/"
+        if path.startswith(prefix) and path.endswith("/batch/read"):
+            to_type = path[len(prefix):-len("/batch/read")]
+            type_id = self.ASSOCIATION_TYPES[to_type][0]
+            return response(200, {"results": [
+                {"from": {"id": contact_id},
+                 "to": [{"toObjectId": int(to_id),
+                         "associationTypes": [{"category": "HUBSPOT_DEFINED", "typeId": type_id, "label": None}]}
+                        for to_id in self._associated_ids(contact_id, to_type)]}
+                for contact_id in ids if self._associated_ids(contact_id, to_type)]})
+        raise AssertionError("unexpected POST " + path)
+
+
+class TestJournalModeEndToEnd(JournalConfigTestCase):
+    """do_sync through the journal sync, the tap's journal streams and hydration, over fake HTTP."""
+
+    FIRST_RUN = utc(2026, 11, 30, 12)
+    SECOND_RUN = utc(2026, 11, 30, 13)
+
+    def setUp(self):
+        super().setUp()
+        tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts"
+        self.crm = FakeCrmServer()
+        self.crm.put_contact("101", "2026-11-29T10:00:00.000Z", "a@example.com", tickets=["9"])
+        self.crm.put_contact("102", "2026-11-29T11:00:00.000Z", "b@example.com")
+        self.crm.put_contact("103", "2026-11-29T09:00:00.000Z", "c@example.com", deals=["5"])
+        self.journal = FakeClient([], latest=off("pinned"))
+
+    def run_sync(self, state, now):
+        """(the Singer messages do_sync wrote, the final state) for one run at `now`."""
+        output = io.StringIO()
+        with patch.object(tap_hubspot.SESSION, "send", side_effect=self.crm.send), \
+             patch("requests.post", side_effect=self.crm.post), \
+             patch.object(webhooks_journal, "WebhooksJournalClient", lambda *_args, **_kwargs: self.journal), \
+             patch.object(singer.utils, "now", return_value=now), \
+             patch("time.sleep"), \
+             patch("tap_hubspot.STREAMS", list(tap_hubspot.STREAMS)), \
+             contextlib.redirect_stdout(output):
+            tap_hubspot.do_sync(state, {"streams": [v3_catalog("contacts")]})
+        messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        states = [message["value"] for message in messages if message["type"] == "STATE"]
+        return messages, states[-1]
+
+    @staticmethod
+    def records(messages):
+        return [(message["stream"], message["record"]) for message in messages if message["type"] == "RECORD"]
+
+    def subscriptions(self, verified_at):
+        return {"0-1": {"id": 1000, "verified_at": verified_at}}
+
+    def test_first_run_polls_and_the_next_reads_changes_deletes_and_association_changes_from_the_journal(self):
+        messages, state = self.run_sync({}, self.FIRST_RUN)
+
+        self.assertEqual([(stream_id, record["id"], record["property_email"])
+                          for stream_id, record in self.records(messages)],
+                         [("contacts", "101", "a@example.com"), ("contacts", "102", "b@example.com"),
+                          ("contacts", "103", "c@example.com")])
+        self.assertEqual(state, {
+            "currently_syncing": None,
+            "bookmarks": {"contacts": {"updatedAt": "2026-11-29T11:00:00.000000Z",
+                                       webhooks_journal.BASELINE_POLLED_KEY: True}},
+            webhooks_journal.STATE_KEY: {
+                "portal_id": 123, "offset": off("pinned"),
+                webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T12:00:00.000000Z"),
+                webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
+                    "0-1": {"id": 1001, "verified_at": "2026-11-30T12:00:00.000000Z"}}}})
+
+        self.crm.contacts["101"].update(updatedAt="2026-11-30T12:30:00.000Z", email="a2@example.com")
+        del self.crm.contacts["102"]
+        self.crm.associate("103", "tickets", "9")
+        self.journal.pages = [[entry(off("o1"), "u1")]]
+        self.journal.files = {"u1": {"journalEvents": [
+            event("UPDATE", 101, occurred_at="2026-11-30T12:30:00Z"),
+            event("DELETE", 102, occurred_at="2026-11-30T12:31:00Z"),
+            dict(event("ASSOCIATION_ADDED", 0, occurred_at="2026-11-30T12:32:00Z"), type="association",
+                 fromObjectTypeId="0-1", fromObjectId=103, toObjectTypeId="0-5", toObjectId=9)]}}
+        del self.crm.requests[:]
+
+        messages, state = self.run_sync(state, self.SECOND_RUN)
+
+        self.assertNotIn(("GET", "/crm/v3/objects/contacts"), self.crm.requests)
+        journal_records = self.records(messages)
+        self.assertEqual([(record["id"], record["property_email"]) for _, record in journal_records],
+                         [("101", "a2@example.com"), ("103", "c@example.com")])
+        self.assertEqual(journal_records[1][1]["associations"]["tickets"],
+                         {"results": [{"id": "9", "type": "contact_to_ticket"}]})
+        self.assertEqual(state, {
+            "currently_syncing": None,
+            "bookmarks": {"contacts": {"updatedAt": "2026-11-30T12:27:00.000000Z",
+                                       webhooks_journal.BASELINE_POLLED_KEY: True}},
+            webhooks_journal.STATE_KEY: {
+                "portal_id": 123, "offset": off("o1"),
+                webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T13:00:00.000000Z"),
+                webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
+                    "0-1": {"id": 1001, "verified_at": "2026-11-30T13:00:00.000000Z"}}}})
+
+        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        polled, _ = self.run_sync({}, self.SECOND_RUN)
+        polled_by_id = {record["id"]: (stream_id, record) for stream_id, record in self.records(polled)}
+        self.assertEqual(journal_records, [polled_by_id["101"], polled_by_id["103"]])
 
 
 if __name__ == "__main__":

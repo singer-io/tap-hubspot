@@ -180,6 +180,9 @@ class FakeClient:  # pylint: disable=too-many-instance-attributes
             raise webhooks_journal.WebhooksJournalException("HTTP 500")
         self.subscriptions.pop(subscription_id, None)
 
+    def check_available(self):
+        self.log.append(("check_available",))
+
     def redact(self, message):
         return webhooks_journal.redact(message)
 
