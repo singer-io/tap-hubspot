@@ -1595,7 +1595,7 @@ class TestHydration(JournalConfigTestCase):
         self.assertEqual({object_id: record["associations"]["companies"] for object_id, record in by_id.items()},
                          {row["id"]: row["associations"]["companies"] for row in rows})
 
-    def test_forbidden_association_types_read_leaves_the_type_out(self, _load, write_record, _ws, _wst):
+    def test_forbidden_association_types_read_reads_that_type_by_id(self, _load, write_record, _ws, _wst):
         rows = [contact("201", {"companies": assoc(("7", "ticket_to_company")),
                                 "contacts": assoc(("5", "ticket_to_contact"))})]
         api = FakeBatchApi(rows, {"company": {"201": rows[0]["associations"]["companies"]},
@@ -1603,7 +1603,8 @@ class TestHydration(JournalConfigTestCase):
                            forbidden={"types/company"})
         with self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
             by_id = self.hydrate_tickets(api, ["201"], write_record)
-        self.assertEqual(set(by_id["201"]["associations"]), {"contacts"})
+        self.assertEqual(by_id["201"]["associations"], rows[0]["associations"])
+        self.assertEqual(api.by_id_calls(), [("201", "company")])
         self.assertIn("company", "".join(logs.output))
 
     def test_forbidden_read_by_id_leaves_the_type_out(self, _load, write_record, _ws, _wst):

@@ -51,7 +51,8 @@ class JournalRun:
     """What the journal streams of one sync share. Made once per sync."""
     # {stream id: schema}, each written once per run as polling does.
     schemas = attr.ib(default=attr.Factory(dict))
-    # {(from type, to type): {type id: list endpoint type name}}.
+    # {(from type, to type): {type id: list endpoint type name}, or None when
+    # the types can't be read}.
     association_type_names = attr.ib(default=attr.Factory(dict))
 
 
@@ -147,11 +148,19 @@ def get_association_type_names(run, from_type, to_type):
     The list endpoint's name for each of a pair's association types, by type id,
     read once per sync. An id listed more than once has no single name, so it is
     left out and records with that type are read the way polling reads them.
+    None when the types can't be read, so every record is read that way.
     """
     key = (from_type, to_type)
     if key not in run.association_type_names:
         url = tap.get_url('association_types', from_type=from_type, to_type=to_type)
-        types = tap.request(url).json().get('results') or []
+        try:
+            types = tap.request(url).json().get('results') or []
+        except tap.SourceUnavailableException as ex:
+            LOGGER.warning("Webhooks Journal: reading %s associations of %s records one record at a time, "
+                           "because their association types can't be read: %s",
+                           to_type, from_type, tap.sanitize_error_message(ex))
+            run.association_type_names[key] = None
+            return None
         id_counts = collections.Counter(str(association_type['id']) for association_type in types)
         run.association_type_names[key] = {str(association_type['id']): association_type['name']
                                            for association_type in types
@@ -250,15 +259,15 @@ def attach_associations(run, from_type, to_type, by_id, object_ids):
     """
     try:
         rows = read_association_rows(from_type, to_type, by_id, object_ids)
-        type_names = get_association_type_names(run, from_type, to_type) if rows else {}
     except tap.SourceUnavailableException as ex:
         warn_associations_left_out(from_type, to_type, ex)
         return []
+    type_names = get_association_type_names(run, from_type, to_type) if rows else {}
     unbuilt = []
     for row in rows:
         record = by_id[str(row['from']['id'])]
         associations = record.setdefault('associations', {})
-        rebuilt = build_list_associations(row, type_names)
+        rebuilt = build_list_associations(row, type_names) if type_names is not None else None
         if rebuilt is None:
             unbuilt.append(record['id'])
         else:

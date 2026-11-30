@@ -161,6 +161,67 @@ class TestJournalPollsStartOver(ConfigTestCase):
         self.assertEqual(seen[0]["bookmarks"]["deals"]["offset"], {"offset": 12})
 
 
+class FakeTypesForbiddenApi:
+    """Ticket batch reads with company associations, where the association types read is forbidden."""
+
+    def __init__(self, ids):
+        self.ids = ids
+        self.get_calls = []
+
+    def post(self, url, body, **_kwargs):
+        ids = [item["id"] for item in body["inputs"]]
+        if "/crm/v4/associations/" in url:
+            return response(200, {"results": [
+                {"from": {"id": object_id},
+                 "to": [{"toObjectId": 7, "associationTypes": [{"category": "HUBSPOT_DEFINED", "typeId": 26}]}]}
+                for object_id in ids]})
+        return response(200, {"results": [{"id": object_id, "updatedAt": "2026-11-01T10:00:00.000Z",
+                                           "properties": {}} for object_id in ids]})
+
+    def get(self, url, *_args, **_kwargs):
+        self.get_calls.append(url)
+        if url.endswith("/types"):
+            raise tap_hubspot.SourceUnavailableException(b'{"category": "MISSING_SCOPES"}')
+        return response(200, {"id": url.split("/")[-1], "associations": {
+            "companies": {"results": [{"id": "7", "type": "ticket_to_company"}]}}})
+
+
+TICKET_SCHEMA = {"type": "object", "properties": {
+    "id": {"type": ["null", "string"]},
+    "updatedAt": {"type": ["null", "string"], "format": "date-time"},
+    "associations": {"type": ["null", "object"], "properties": {"companies": {
+        "type": ["null", "object"], "properties": {"results": {"type": ["null", "array"], "items": {
+            "type": ["null", "object"], "properties": {"id": {"type": ["null", "string"]},
+                                                       "type": {"type": ["null", "string"]}}}}}}}}}}
+
+
+@patch("singer.write_state")
+@patch("singer.write_schema")
+@patch("singer.write_record")
+@patch("tap_hubspot.load_schema", side_effect=lambda stream_id: copy.deepcopy(TICKET_SCHEMA))
+class TestForbiddenAssociationTypes(ConfigTestCase):
+
+    def test_records_are_read_by_id_and_the_types_are_asked_for_once_per_run(self, _load, write_record, _ws, _wst):
+        ids = [str(i) for i in range(150)]
+        api = FakeTypesForbiddenApi(ids)
+        catalog = selected_catalog("tickets", TICKET_SCHEMA)
+        catalog["metadata"].append({"breadcrumb": ["properties", "associations"],
+                                    "metadata": {"inclusion": "available", "selected": True}})
+        with patch("tap_hubspot.post_search_endpoint", side_effect=api.post), \
+             patch("tap_hubspot.request", side_effect=api.get), \
+             self.assertLogs(tap_hubspot.LOGGER, level="WARNING") as logs:
+            journal_hydration.hydrate_and_emit({}, tap_hubspot.Context({"streams": [catalog]}), "tickets",
+                                               ObjectChanges(ids, []), utc(2026, 11, 2), JournalRun())
+
+        records = [call.args[1] for call in write_record.call_args_list]
+        self.assertEqual(len(records), 150)
+        self.assertTrue(all(record["associations"]["companies"]["results"] == [{"id": "7", "type": "ticket_to_company"}]
+                            for record in records))
+        self.assertEqual(len([url for url in api.get_calls if url.endswith("/types")]), 1)
+        self.assertEqual(len([url for url in api.get_calls if not url.endswith("/types")]), 150)
+        self.assertTrue(all("Webhooks Journal:" in line for line in logs.output))
+
+
 class TestJournalSpecs(unittest.TestCase):
 
     def test_each_spec_bookmarks_the_key_polling_replicates_by(self):
