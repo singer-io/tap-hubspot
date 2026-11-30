@@ -1,7 +1,7 @@
 # Changelog
 
 ## 4.8.0
-  * Add an opt-in Webhooks Journal mode for the `contacts`, `companies`, `deals`, `tickets` and custom object streams, enabled per stream with `webhooks_journal_streams`. Changed record ids come from HubSpot's Webhooks Journal and are read through the existing endpoints, so records and state are unchanged. Requires `client_id` and `client_secret` with the `developer.webhooks_journal.read`, `developer.webhooks_journal.subscriptions.read` and `developer.webhooks_journal.subscriptions.write` scopes [#PR](https://github.com/singer-io/tap-hubspot/pull/PR)
+  * Add an opt-in Webhooks Journal mode for the `contacts`, `companies`, `deals`, `tickets` and custom object streams, enabled per stream with `webhooks_journal_streams`. Changed record ids come from HubSpot's Webhooks Journal and are read through the existing endpoints, so records are unchanged and existing bookmarks keep working; journal mode adds its own state alongside them. Requires `client_id` and `client_secret` with the `developer.webhooks_journal.read`, `developer.webhooks_journal.subscriptions.read` and `developer.webhooks_journal.subscriptions.write` scopes [#PR](https://github.com/singer-io/tap-hubspot/pull/PR)
 
 ## 4.7.1
   * Exclude `contact_lists` and `list_memberships` from discovery when the `contact_lists` access probe gets HTTP 403, without retrying, instead of failing discovery for every stream. A POST 403 during sync still fails the sync [SAC-32532] [#311](https://github.com/singer-io/tap-hubspot/pull/311)

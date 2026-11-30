@@ -646,10 +646,10 @@ def _validate_journal_state(STATE, portal_id):
         return journal_state
     if isinstance(journal_state, dict):
         # The app's subscriptions on that portal may be in use by another connection.
-        LOGGER.warning("Webhooks Journal state belongs to portal %s, not %s; starting over. Its "
+        LOGGER.warning("Webhooks Journal: state belongs to portal %s, not %s; starting over. Its "
                        "subscriptions are forgotten, not deleted.", journal_state.get(PORTAL_ID_KEY), portal_id)
     elif journal_state is not None:
-        LOGGER.warning("Webhooks Journal state is not a JSON object; starting over")
+        LOGGER.warning("Webhooks Journal: state is not a JSON object; starting over")
     STATE.pop(STATE_KEY, None)
     # A baseline poll only counts together with the offset pinned before it.
     _clear_all_baseline_polled(STATE)
