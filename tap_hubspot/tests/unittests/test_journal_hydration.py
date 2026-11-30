@@ -1235,11 +1235,12 @@ def journal_stream_for(stream_id, sync, catalogs=None):
 
 class TestJournalPollsStartOver(JournalConfigTestCase):
 
-    def polled_state(self, stream_id, state, catalogs=None):
+    def polled_state(self, stream_id, state, catalogs=None, restart=True):
         seen = []
         sync = MagicMock(side_effect=lambda state, ctx: seen.append(copy.deepcopy(state)) or state)
+        stream = journal_stream_for(stream_id, sync, catalogs)
         with patch("singer.write_state"):
-            journal_stream_for(stream_id, sync, catalogs).poll(state)
+            stream.poll(stream.restart_poll(state) if restart else state)
         return seen[0]["bookmarks"]
 
     def test_companies_poll_drops_the_page_offsets_and_folds_in_the_earlier_sync_start(self):
@@ -1272,6 +1273,15 @@ class TestJournalPollsStartOver(JournalConfigTestCase):
         state = {"bookmarks": {"contacts": {"updatedAt": "2026-11-10T00:00:00.000000Z"}}}
         bookmarks = self.polled_state("contacts", state)
         self.assertEqual(bookmarks, {"contacts": {"updatedAt": "2026-11-10T00:00:00.000000Z"}})
+
+    def test_journal_streams_poll_without_restarting_resumes_from_the_page_offsets(self):
+        state = {"bookmarks": {
+            "companies": {"current_sync_start": "2026-11-05T00:00:00.000000Z", "offset": {"offset": 77}},
+            "contacts_by_company": {"offset": {"offset": 70}}}}
+        bookmarks = self.polled_state("companies", copy.deepcopy(state), [selected_catalog("companies"),
+                                                                          selected_catalog("contacts_by_company")],
+                                      restart=False)
+        self.assertEqual(bookmarks, state["bookmarks"])
 
     @patch("singer.write_state")
     def test_polling_only_runs_still_resume_from_the_page_offset(self, _write_state):

@@ -206,9 +206,13 @@ def steady_client(log, **kwargs):
     return FakeClient(log, synced=STEADY_TYPES, **kwargs)
 
 
+# Where a fake stream's poll keeps its page offset, which restarting the poll drops.
+PAGE_OFFSET_KEY = "offset"
+
+
 def fake_stream(log, stream_id, object_type_id, emit=None, poll_error=None, bookmark_keys=("updatedAt",),
-                polled_bookmarks=None, associated=()):
-    def poll(state):
+                polled_bookmarks=None, associated=(), poll=None):
+    def default_poll(state):
         log.append(("poll", stream_id))
         if polled_bookmarks is not None:
             polled_bookmarks.append(copy.deepcopy(state.get("bookmarks", {}).get(stream_id)))
@@ -216,11 +220,18 @@ def fake_stream(log, stream_id, object_type_id, emit=None, poll_error=None, book
             raise poll_error
         return state
 
+    def restart_poll(state):
+        bookmark = state.get("bookmarks", {}).get(stream_id)
+        if isinstance(bookmark, dict):
+            bookmark.pop(PAGE_OFFSET_KEY, None)
+        return state
+
     def default_emit(state, changes, ceiling):
         log.append(("emit", stream_id, changes, ceiling, state[webhooks_journal.STATE_KEY].get("offset")))
         return state
 
-    return JournalStream(stream_id, object_type_id, poll, emit or default_emit, bookmark_keys, associated)
+    return JournalStream(stream_id, object_type_id, poll or default_poll, restart_poll, emit or default_emit, bookmark_keys,
+                         associated)
 
 
 def entry(offset, url):

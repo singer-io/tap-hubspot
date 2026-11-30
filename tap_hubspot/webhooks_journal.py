@@ -52,6 +52,9 @@ SUBSCRIPTION_ID_KEY = "id"
 VERIFIED_AT_KEY = "verified_at"
 # Kept in each stream's bookmarks, so resetting a table also makes it poll again.
 BASELINE_POLLED_KEY = "webhooks_journal_baseline_polled"
+# Set once the stream's baseline poll has started over after the offset was
+# pinned, so a later run resumes that poll instead of starting over again.
+BASELINE_POLL_STARTED_KEY = "webhooks_journal_baseline_poll_started"
 
 JOURNAL_RETENTION = datetime.timedelta(days=3)
 # Allows for clock skew and the time between checking and reading.
@@ -598,6 +601,9 @@ class JournalStream:
     # (STATE) -> STATE: the stream's normal polling sync. Raises
     # StreamUnavailableException when the stream can't be read (for example HTTP 403).
     poll = attr.ib()
+    # (STATE) -> STATE: drops what an interrupted poll left behind, so the next
+    # poll lists every record again instead of resuming.
+    restart_poll = attr.ib()
     # (STATE, ObjectChanges, bookmark_ceiling) -> STATE: reads the changed ids and
     # emits them; may raise StreamUnavailableException. The ceiling is the newest
     # occurredAt among the consumed events of the stream's object type.
@@ -651,20 +657,33 @@ def _is_baseline_polled(STATE, stream_id):
     return singer.get_bookmark(STATE, stream_id, BASELINE_POLLED_KEY) is True
 
 
+def _is_baseline_poll_started(STATE, stream_id):
+    return singer.get_bookmark(STATE, stream_id, BASELINE_POLL_STARTED_KEY) is True
+
+
+def _mark_baseline_poll_started(STATE, stream_id):
+    singer.write_bookmark(STATE, stream_id, BASELINE_POLL_STARTED_KEY, True)
+
+
 def _mark_baseline_polled(STATE, stream_id):
     singer.write_bookmark(STATE, stream_id, BASELINE_POLLED_KEY, True)
+    STATE["bookmarks"][stream_id].pop(BASELINE_POLL_STARTED_KEY, None)
+
+
+def _clear_baseline_marks(bookmark):
+    if isinstance(bookmark, dict):
+        bookmark.pop(BASELINE_POLLED_KEY, None)
+        bookmark.pop(BASELINE_POLL_STARTED_KEY, None)
 
 
 def _clear_baseline_polled(STATE, stream_id):
-    bookmark = STATE.get("bookmarks", {}).get(stream_id)
-    if isinstance(bookmark, dict):
-        bookmark.pop(BASELINE_POLLED_KEY, None)
+    _clear_baseline_marks(STATE.get("bookmarks", {}).get(stream_id))
 
 
 def _clear_all_baseline_polled(STATE, keep=()):
     for stream_id, bookmark in STATE.get("bookmarks", {}).items():
-        if stream_id not in keep and isinstance(bookmark, dict):
-            bookmark.pop(BASELINE_POLLED_KEY, None)
+        if stream_id not in keep:
+            _clear_baseline_marks(bookmark)
 
 
 def _parse_time(value):
@@ -1004,6 +1023,8 @@ def _pin_latest_offset(STATE, client):
     # is also in the journal from here on. Overlap only re-emits records.
     pinned_at = utils.now()
     offset = client.latest_offset()
+    # A baseline poll only counts, finished or started, together with the offset pinned before it.
+    _clear_all_baseline_polled(STATE)
     journal_state = _journal_state(STATE)
     # A stored None means the journal was empty when pinned: read from the earliest entry.
     journal_state[OFFSET_KEY] = offset
@@ -1019,14 +1040,21 @@ def _pin_latest_offset(STATE, client):
 def _baseline_poll(STATE, streams):
     """
     Poll each stream that hasn't been polled since the offset was pinned, so the
-    journal only has to cover changes after that. Returns (STATE, the streams
-    whose changes can be read from the journal).
+    journal only has to cover changes after that. A poll interrupted before the
+    pin skipped the changes made since to the records it had already listed, so
+    the first baseline poll after the pin starts over; one interrupted after it
+    resumes. Returns (STATE, the streams whose changes can be read from the
+    journal).
     """
     ready = []
     for stream in streams:
         if not _is_baseline_polled(STATE, stream.tap_stream_id):
             LOGGER.info("Webhooks Journal: baseline poll of %s before reading its changes from the journal",
                         stream.tap_stream_id)
+            if not _is_baseline_poll_started(STATE, stream.tap_stream_id):
+                STATE = stream.restart_poll(STATE)
+                _mark_baseline_poll_started(STATE, stream.tap_stream_id)
+                singer.write_state(STATE)
             STATE, polled = _poll(STATE, stream)
             if not polled:
                 continue
@@ -1260,7 +1288,6 @@ def sync(STATE, client, streams):
     except JournalOffsetNotFoundException as exc:
         LOGGER.warning("Webhooks Journal: %s. Changes since then may have aged out, so every "
                        "journal stream gets a baseline poll from its bookmark again.", client.redact(exc))
-        _clear_all_baseline_polled(STATE)
         STATE = _pin_latest_offset(STATE, client)
         STATE, _ = _baseline_poll(STATE, ready)
     return STATE

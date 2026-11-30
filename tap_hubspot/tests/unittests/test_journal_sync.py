@@ -1,5 +1,6 @@
 """The journal sync: subscriptions, baseline polls, reading changes, expiry and deletes."""
 
+import copy
 import datetime
 import unittest
 import weakref
@@ -11,8 +12,8 @@ import singer
 from tap_hubspot import webhooks_journal
 from tap_hubspot.webhooks_journal import JournalStream, ObjectChanges
 from tap_hubspot.tests.unittests.journal_fakes import (
-    FakeClient, PENDING, VERIFIED_AT, association_event, baseline_polled_streams, entry, event, fake_stream,
-    journal_state, off, real_client, steady_client, stored, stored_ids, utc)
+    FakeClient, PAGE_OFFSET_KEY, PENDING, VERIFIED_AT, association_event, baseline_polled_streams, entry, event,
+    fake_stream, journal_state, off, real_client, steady_client, steady_id, stored, stored_ids, utc)
 
 
 def stored_association_ids(state):
@@ -285,6 +286,91 @@ class TestEmptyJournal(JournalSyncTestCase):
 
         self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o1"))
         self.assertNotIn(webhooks_journal.CONFIRMED_EMPTY_KEY, state[webhooks_journal.STATE_KEY])
+
+
+class Killed(Exception):
+    """The run stopping part way, as when its process is killed."""
+
+
+class TestInterruptedBaselinePoll(JournalSyncTestCase):
+    """Each run starts from the state the previous one last wrote."""
+
+    def run_sync(self, state, client, kill=False):
+        """
+        One run of a deals stream whose poll writes a page offset, then is killed
+        or finishes. Returns ([(the deals bookmark each poll started from, the
+        one last written before it)], the state last written).
+        """
+        polled = []
+        written = [copy.deepcopy(state)]
+
+        def poll(state):
+            polled.append((copy.deepcopy(state["bookmarks"].get("deals")),
+                           copy.deepcopy(written[-1].get("bookmarks", {}).get("deals"))))
+            singer.write_bookmark(state, "deals", PAGE_OFFSET_KEY, {"offset": 5})
+            singer.write_state(state)
+            if kill:
+                raise Killed()
+            del state["bookmarks"]["deals"][PAGE_OFFSET_KEY]
+            return state
+
+        stream = fake_stream([], "deals", "0-3", poll=poll)
+        with patch("singer.write_state", side_effect=lambda state: written.append(copy.deepcopy(state))), \
+             self.assertLogs(webhooks_journal.LOGGER, level="INFO"):
+            try:
+                webhooks_journal.sync(copy.deepcopy(state), client, [stream])
+            except Killed:
+                pass
+        return polled, written[-1]
+
+    def test_first_baseline_poll_after_the_pin_starts_over_and_says_so_before_polling(self):
+        # Left by a polling sync killed before journal mode was turned on.
+        state = with_bookmark({}, "deals", offset={"offset": 3})
+
+        polled, state = self.run_sync(state, FakeClient([]), kill=True)
+
+        started = {webhooks_journal.BASELINE_POLL_STARTED_KEY: True}
+        self.assertEqual(polled, [(started, started)])
+        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+
+    def test_baseline_poll_killed_part_way_resumes_on_the_next_run(self):
+        client = FakeClient([])
+        _, state = self.run_sync(with_bookmark({}, "deals", offset={"offset": 3}), client, kill=True)
+
+        polled, state = self.run_sync(state, client)
+
+        self.assertEqual(polled[0][0], {webhooks_journal.BASELINE_POLL_STARTED_KEY: True,
+                                        PAGE_OFFSET_KEY: {"offset": 5}})
+        self.assertEqual(state["bookmarks"]["deals"], {webhooks_journal.BASELINE_POLLED_KEY: True})
+
+    def test_repinning_starts_the_baseline_poll_over(self):
+        expired = webhooks_journal.JournalOffsetNotFoundException("gone")
+        for case, state in (
+                ("offset aged out", journal_state(baseline_polled=["deals"])),
+                ("journal state for another portal", journal_state(portal_id=999))):
+            with self.subTest(case):
+                with_bookmark(state, "deals", offset={"offset": 5},
+                              **{webhooks_journal.BASELINE_POLL_STARTED_KEY: True})
+
+                polled, state = self.run_sync(state, steady_client([], pages=[expired]), kill=True)
+
+                started = {webhooks_journal.BASELINE_POLL_STARTED_KEY: True}
+                self.assertEqual(polled, [(started, started)])
+                self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+
+    def test_poll_instead_of_the_journal_resumes_and_the_next_baseline_poll_starts_over(self):
+        client = steady_client([])
+        client.failing_subscriptions = {"0-3"}
+        del client.subscriptions[steady_id("0-3")]
+        state = with_bookmark(journal_state(), "deals", offset={"offset": 3},
+                              **{webhooks_journal.BASELINE_POLL_STARTED_KEY: True})
+
+        polled, state = self.run_sync(state, client, kill=True)
+        self.assertEqual(polled[0][0], {PAGE_OFFSET_KEY: {"offset": 3}})
+        self.assertEqual(polled[0][1], {PAGE_OFFSET_KEY: {"offset": 3}})
+
+        polled, _ = self.run_sync(state, steady_client([]))
+        self.assertEqual(polled[0][0], {webhooks_journal.BASELINE_POLL_STARTED_KEY: True})
 
 
 def synced_state(subscriptions, baseline_polled_ids):
@@ -866,7 +952,8 @@ class TestRewindOnDrift(JournalSyncTestCase):
             [], "companies", "0-2", bookmark_keys=("property_hs_lastmodifieddate", "hs_lastmodifieddate"),
             polled_bookmarks=polled)])
 
-        self.assertEqual(polled[0], {"current_sync_start": "2026-11-10T00:00:00.000000Z"})
+        self.assertEqual(polled[0], {"current_sync_start": "2026-11-10T00:00:00.000000Z",
+                                     webhooks_journal.BASELINE_POLL_STARTED_KEY: True})
 
     def test_only_the_older_bookmark_key_is_rewound_when_it_is_the_one_stored(self, _write_state):
         state = with_bookmark(journal_state(baseline_polled=["deals"], subscriptions={"0-3": 103}), "deals",
@@ -879,7 +966,8 @@ class TestRewindOnDrift(JournalSyncTestCase):
             [], "deals", "0-3", bookmark_keys=("property_hs_lastmodifieddate", "hs_lastmodifieddate"),
             polled_bookmarks=polled)])
 
-        self.assertEqual(polled[0], {"hs_lastmodifieddate": "2026-11-01T08:55:00.000000Z"})
+        self.assertEqual(polled[0], {"hs_lastmodifieddate": "2026-11-01T08:55:00.000000Z",
+                                     webhooks_journal.BASELINE_POLL_STARTED_KEY: True})
 
     def test_subscription_verified_and_active_records_when(self, _write_state):
         client = FakeClient([])
@@ -1353,7 +1441,7 @@ class TestCompactingFiles(JournalSyncTestCase):
 class TestSubscriptionKinds(unittest.TestCase):
 
     def stream(self, associated):
-        return JournalStream("tickets", "0-5", None, None, (), associated)
+        return JournalStream("tickets", "0-5", None, None, None, (), associated)
 
     def test_what_the_tap_writes_reads_back_as_not_drifted(self):
         for kind in webhooks_journal.SUBSCRIPTION_KINDS:

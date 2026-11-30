@@ -545,11 +545,11 @@ def hydrate_and_emit(STATE, ctx, stream_id, changes, ceiling, run):
 
 def restart_interrupted_poll(STATE, stream_id):
     """
-    Make the poll cover every change up to the journal offset pinned before it.
-    A poll that stopped part way leaves a page offset, which would make this one
-    skip the records listed before it, and companies also leave the time it
-    started, which this one would take as its own. Clear both, first moving the
-    bookmark back to that time if it is later.
+    Make the next poll cover every change up to the journal offset pinned before
+    it. A poll that stopped part way leaves a page offset, which would make the
+    next one skip the records listed before it, and companies also leave the
+    time it started, which the next one would take as its own. Clear both, first
+    moving the bookmark back to that time if it is later.
     """
     spec = get_spec(stream_id)
     for offset_stream_id in (stream_id,) + spec.child_offset_stream_ids:
@@ -570,7 +570,6 @@ def make_journal_stream(stream, ctx, custom_objects, run):
     spec = get_spec(stream_id)
 
     def poll(STATE):
-        STATE = restart_interrupted_poll(STATE, stream_id)
         try:
             return tap.run_stream_sync(STATE, ctx, stream, custom_objects)
         except tap.SourceUnavailableException as ex:
@@ -582,8 +581,10 @@ def make_journal_stream(stream, ctx, custom_objects, run):
         except tap.SourceUnavailableException as ex:
             raise webhooks_journal.StreamUnavailableException(tap.sanitize_error_message(ex)) from ex
 
-    return webhooks_journal.JournalStream(stream_id, spec.object_type_id or custom_objects[stream_id], poll, emit,
-                                          spec.bookmark_keys, get_journal_associated_object_type_ids(stream_id, ctx))
+    return webhooks_journal.JournalStream(
+        stream_id, spec.object_type_id or custom_objects[stream_id], poll,
+        lambda STATE: restart_interrupted_poll(STATE, stream_id), emit, spec.bookmark_keys,
+        get_journal_associated_object_type_ids(stream_id, ctx))
 
 
 def get_journal_associated_object_type_ids(stream_id, ctx):

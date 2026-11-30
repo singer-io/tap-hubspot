@@ -19,12 +19,12 @@ from tap_hubspot.tests.unittests.journal_fakes import (
 
 def write_object_subscription(client, object_type_id):
     return webhooks_journal.OBJECT_SUBSCRIPTIONS.write(
-        client, JournalStream("stream", object_type_id, None, None))
+        client, JournalStream("stream", object_type_id, None, None, None))
 
 
 def write_association_subscription(client, object_type_id, associated_object_type_ids):
     return webhooks_journal.ASSOCIATION_SUBSCRIPTIONS.write(
-        client, JournalStream("stream", object_type_id, None, None, (), associated_object_type_ids))
+        client, JournalStream("stream", object_type_id, None, None, None, (), associated_object_type_ids))
 
 
 @patch("time.sleep")
