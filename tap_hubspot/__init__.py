@@ -768,8 +768,7 @@ def sync_companies(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     bumble_bee = Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING)
-    bookmark_key = 'property_hs_lastmodifieddate'
-    bookmark_field_in_record = 'hs_lastmodifieddate'
+    bookmark_key, bookmark_field_in_record = V1_BOOKMARK_KEYS
 
     start = utils.strptime_to_utc(get_start(STATE, "companies", bookmark_key, older_bookmark_key=bookmark_field_in_record))
     LOGGER.info("sync_companies from %s", start)
@@ -856,7 +855,7 @@ def has_selected_custom_field(mdata):
 def sync_deals(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
-    bookmark_key = 'property_hs_lastmodifieddate'
+    bookmark_key = V1_BOOKMARK_KEYS[0]
     # The Bookmark field('hs_lastmodifieddate') available in the record is different from
     # the tap's bookmark key(property_hs_lastmodifieddate).
     # `hs_lastmodifieddate` is available in the properties field at the nested level.
@@ -865,7 +864,7 @@ def sync_deals(STATE, ctx):
     # prefix `property_` along with each field.
     # That's why bookmark_key is `property_hs_lastmodifieddate` so that we can mark it as automatic inclusion.
 
-    last_modified_date = 'hs_lastmodifieddate'
+    last_modified_date = V1_BOOKMARK_KEYS[1]
 
     # Tap was used to write bookmark using replication key `hs_lastmodifieddate`.
     # Now, as the replication key gets changed to "property_hs_lastmodifieddate", `get_start` function would return
