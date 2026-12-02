@@ -1,7 +1,7 @@
 # Changelog
 
 ## 5.1.0
-  * Add an opt-in Webhooks Journal mode for the `contacts`, `companies`, `deals`, `tickets` and custom object streams, turned on for every selected stream that supports it with the `webhooks_journal` config flag. Changed record ids come from HubSpot's Webhooks Journal and are read through the existing endpoints, so records are unchanged and existing bookmarks keep working; journal mode keeps its own state in a `_webhooks_journal` entry under `bookmarks`. Requires `client_id` and `client_secret` with the `developer.webhooks_journal.read`, `developer.webhooks_journal.subscriptions.read` and `developer.webhooks_journal.subscriptions.write` scopes [#PR](https://github.com/singer-io/tap-hubspot/pull/PR)
+  * Add an opt-in Webhooks Journal mode for the `contacts`, `companies`, `deals`, `tickets` and custom object streams, turned on for every selected stream that supports it with the `webhooks_journal` config flag. Changed record ids come from HubSpot's Webhooks Journal and are read through the existing endpoints, so records are unchanged and existing bookmarks keep working; journal mode keeps its own state in a `_webhooks_journal` entry under `bookmarks`. Requires `client_id` and `client_secret` with the `developer.webhooks_journal.read`, `developer.webhooks_journal.subscriptions.read` and `developer.webhooks_journal.subscriptions.write` scopes [#314](https://github.com/singer-io/tap-hubspot/pull/314)
 
 ## 5.0.0
   * Migrated the deal_pipelines stream to the new HubSpot CRM Pipelines API to replace the deprecated v1 endpoint ahead of its sunset. [#312](https://github.com/singer-io/tap-hubspot/pull/312)
