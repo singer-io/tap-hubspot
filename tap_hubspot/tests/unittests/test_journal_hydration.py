@@ -98,11 +98,12 @@ class TestParseEnabled(unittest.TestCase):
         for value, enabled in (("true", True), ("TRUE", True), ("True", True), ("false", False), ("FALSE", False)):
             self.assertIs(webhooks_journal.parse_enabled(value), enabled, value)
 
-    def test_missing_means_off(self):
+    def test_missing_or_empty_means_off(self):
         self.assertIs(webhooks_journal.parse_enabled(None), False)
+        self.assertIs(webhooks_journal.parse_enabled(""), False)
 
     def test_other_values_are_rejected(self):
-        for value in ("", "yes", "1", 1, 0, ["contacts"], "contacts,deals"):
+        for value in (" ", "yes", "1", 1, 0, ["contacts"], "contacts,deals"):
             with self.assertRaises(ValueError, msg=repr(value)):
                 webhooks_journal.parse_enabled(value)
 

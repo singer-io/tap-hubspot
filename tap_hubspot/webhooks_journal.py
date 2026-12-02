@@ -122,9 +122,10 @@ def parse_enabled(value):
     """
     Whether the webhooks_journal config value turns journal mode on. Accepts a
     bool or "true"/"false" in any case, since some runners pass every config
-    value as a string. Missing means off.
+    value as a string. Missing or empty means off, since a form can send an
+    untouched field as an empty string.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or value == "" or isinstance(value, bool):
         return value is True
     if str(value).lower() not in ("true", "false"):
         raise ValueError("Invalid value for webhooks_journal. It should be either 'true' or 'false'.")
