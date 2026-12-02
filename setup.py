@@ -3,7 +3,7 @@
 from setuptools import setup
 
 setup(name='tap-hubspot',
-      version='5.0.0',
+      version='5.1.0',
       description='Singer.io tap for extracting data from the HubSpot API',
       author='Stitch',
       url='http://singer.io',
@@ -13,6 +13,8 @@ setup(name='tap-hubspot',
           'attrs==16.3.0',
           'singer-python==5.15.0',
           'requests==2.34.2',
+          # The Webhooks Journal download cap relies on its decompression limits.
+          'urllib3>=2.6',
           'backoff==1.10.0',
       ],
       extras_require= {

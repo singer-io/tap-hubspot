@@ -18,6 +18,7 @@ from singer import utils
 from singer import (transform,
                     UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING,
                     Transformer, _transform_datetime)
+from tap_hubspot import webhooks_journal
 
 LOGGER = singer.get_logger()
 SESSION = requests.Session()
@@ -49,6 +50,17 @@ BASE_URL = "https://api.hubapi.com"
 
 CONTACTS_BY_COMPANY = "contacts_by_company"
 
+# The keys the deals/companies (v1) and v3 CRM object syncs read their bookmark
+# from, in the order they try them.
+V1_BOOKMARK_KEYS = ('property_hs_lastmodifieddate', 'hs_lastmodifieddate')
+V3_BOOKMARK_KEYS = ('updatedAt',)
+# The association types each v3 stream's list request asks for.
+V3_REQUESTED_ASSOCIATIONS = {
+    "contacts": "tickets,companies,deals",
+    "tickets": "contact,company,deals",
+    "custom_objects": "emails,meetings,notes,tasks,calls,conversations,contacts,companies,deals,tickets",
+}
+
 DEFAULT_CHUNK_SIZE = 1000 * 60 * 60 * 24
 
 V3_PREFIXES = {'hs_v2_date_entered', 'hs_v2_date_exited', 'hs_v2_latest_time_in'}
@@ -69,7 +81,12 @@ CONFIG = {
     "hapikey": None,
     "include_inactives": None,
     "select_fields_by_default": None,
+    "webhooks_journal": None,
 }
+
+# The portal the OAuth token belongs to, from the token response. Kept out of
+# CONFIG so that no config value can stand in for it.
+TOKEN_PORTAL_ID = None
 
 # Maps each parent stream to the endpoint key and minimal params for access probing.
 # Child streams are excluded since their access is governed by the parent.
@@ -98,6 +115,8 @@ ENDPOINTS = {
     "companies_recent":     "/companies/v2/companies/recent/modified",
     "companies_detail":     "/companies/v2/companies/{company_id}",
     "contacts_by_company_v3": "/crm/v3/associations/company/contact/batch/read",
+    "associations_batch_read": "/crm/v4/associations/{from_type}/{to_type}/batch/read",
+    "association_types":    "/crm/v3/associations/{from_type}/{to_type}/types",
 
     "deals_properties":     "/properties/v1/deals/properties",
     "deals_all":            "/deals/v1/deal/paged",
@@ -269,8 +288,12 @@ def load_associated_company_schema():
     associated_company_schema['properties']['portal-id'] = associated_company_schema['properties'].pop('portalId')
     return associated_company_schema
 
+def load_schema_file(entity_name):
+    """The stream's schema file, without the properties load_schema reads from HubSpot."""
+    return utils.load_json(get_abs_path('schemas/{}.json'.format(entity_name)))
+
 def load_schema(entity_name):
-    schema = utils.load_json(get_abs_path('schemas/{}.json'.format(entity_name)))
+    schema = load_schema_file(entity_name)
     if entity_name in ["contacts", "companies", "deals", "tickets"]:
         custom_schema = get_custom_schema(entity_name)
 
@@ -317,6 +340,8 @@ def acquire_access_token_from_refresh_token():
     auth = resp.json()
     CONFIG['access_token'] = auth['access_token']
     CONFIG['refresh_token'] = auth['refresh_token']
+    global TOKEN_PORTAL_ID # pylint: disable=global-statement
+    TOKEN_PORTAL_ID = int(auth['hub_id']) if webhooks_journal.is_digits(auth.get('hub_id')) else None
     CONFIG['token_expires'] = (
         datetime.datetime.utcnow() +
         datetime.timedelta(seconds=auth['expires_in'] - 600))
@@ -403,7 +428,7 @@ def get_params_and_headers(params):
                       jitter=None,
                       on_giveup=on_giveup,
                       interval=10)
-def request(url, params=None):
+def request(url, params=None, missing_ok=False):
 
     params, headers = get_params_and_headers(params)
 
@@ -420,6 +445,8 @@ def request(url, params=None):
             raise SourceUnavailableException(resp.content)
         elif resp.status_code == 414:
             raise UriTooLongException(resp.content)
+        elif resp.status_code == 404 and missing_ok:
+            return None
         resp.raise_for_status()
 
     return resp
@@ -574,8 +601,9 @@ def post_search_endpoint(url, data, params=None, forbidden_as_unavailable=False)
             raise InvalidAuthException(
                 f"HTTP 401 Unauthorized. Verify the configured credentials or OAuth token. {reason}"
             )
-        # Only the discovery probe opts in: do_sync logs SourceUnavailableException
-        # and exits 0, which would hide a forbidden POST during sync.
+        # Only the discovery probe and journal hydration opt in: do_sync logs
+        # SourceUnavailableException and exits 0, which would hide a forbidden POST
+        # during sync.
         if resp.status_code == 403 and forbidden_as_unavailable:
             raise SourceUnavailableException(resp.content)
 
@@ -665,15 +693,18 @@ default_contact_params = {
     'count': 100,
 }
 
+def get_contacts_params(catalog, mdata):
+    return {
+        'limit': 100,
+        'properties': get_selected_property_fields(catalog, mdata),
+        'associations': V3_REQUESTED_ASSOCIATIONS['contacts']
+    }
+
 def sync_contacts(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     stream_id = "contacts"
-    params = {
-        'limit': 100,
-        'properties': get_selected_property_fields(catalog, mdata),
-        'associations': 'tickets,companies,deals'
-    }
+    params = get_contacts_params(catalog, mdata)
 
     return sync_v3_stream(STATE, ctx, stream_id, params)
 
@@ -693,6 +724,17 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
     if len(company_ids) == 0:
         return STATE
 
+    write_contacts_by_company_records(STATE, ctx, company_ids)
+    STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
+    singer.write_state(STATE)
+    return STATE
+
+def write_contacts_by_company_records(STATE, ctx, company_ids):
+    """
+    Write the contacts_by_company records of these companies, without the offset
+    polling resumes from: journal mode reads companies by id, so an offset from
+    it would make a later poll skip companies.
+    """
     schema = load_schema(CONTACTS_BY_COMPANY)
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
@@ -709,20 +751,24 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
                               'contact-id' : contact['id']}
                     record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
                     singer.write_record("contacts_by_company", record, time_extracted=utils.now())
-    STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
-    singer.write_state(STATE)
-    return STATE
 
 default_company_params = {
     'limit': 250, 'properties': ["createdate", "hs_lastmodifieddate"]
 }
 
+def get_v1_modified_time(row_properties, last_modified_key):
+    """Modified time of a v1 (deals/companies) record; HubSpot returns timestamps in millis."""
+    for key in (last_modified_key, 'createdate'):
+        if key in row_properties:
+            timestamp_millis = row_properties[key]['timestamp'] / 1000.0
+            return datetime.datetime.fromtimestamp(timestamp_millis, datetime.timezone.utc)
+    return None
+
 def sync_companies(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     bumble_bee = Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING)
-    bookmark_key = 'property_hs_lastmodifieddate'
-    bookmark_field_in_record = 'hs_lastmodifieddate'
+    bookmark_key, bookmark_field_in_record = V1_BOOKMARK_KEYS
 
     start = utils.strptime_to_utc(get_start(STATE, "companies", bookmark_key, older_bookmark_key=bookmark_field_in_record))
     LOGGER.info("sync_companies from %s", start)
@@ -764,17 +810,9 @@ def sync_companies(STATE, ctx):
     # This list collects the recently modified company ids to extract `contacts_by_company` records in batch
     company_ids = []
     with bumble_bee:
-        for row in gen_request(STATE, 'companies', url, default_company_params, 'companies', 'has-more', ['offset'], ['offset']):
-            row_properties = row['properties']
-            modified_time = None
-            if bookmark_field_in_record in row_properties:
-                # Hubspot returns timestamps in millis
-                timestamp_millis = row_properties[bookmark_field_in_record]['timestamp'] / 1000.0
-                modified_time = datetime.datetime.fromtimestamp(timestamp_millis, datetime.timezone.utc)
-            elif 'createdate' in row_properties:
-                # Hubspot returns timestamps in millis
-                timestamp_millis = row_properties['createdate']['timestamp'] / 1000.0
-                modified_time = datetime.datetime.fromtimestamp(timestamp_millis, datetime.timezone.utc)
+        # gen_request writes each page's offset into the params, so copy them for this sync.
+        for row in gen_request(STATE, 'companies', url, dict(default_company_params), 'companies', 'has-more', ['offset'], ['offset']):
+            modified_time = get_v1_modified_time(row['properties'], bookmark_field_in_record)
 
             if modified_time and modified_time >= max_bk_value:
                 max_bk_value = modified_time
@@ -817,7 +855,7 @@ def has_selected_custom_field(mdata):
 def sync_deals(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
-    bookmark_key = 'property_hs_lastmodifieddate'
+    bookmark_key = V1_BOOKMARK_KEYS[0]
     # The Bookmark field('hs_lastmodifieddate') available in the record is different from
     # the tap's bookmark key(property_hs_lastmodifieddate).
     # `hs_lastmodifieddate` is available in the properties field at the nested level.
@@ -826,7 +864,7 @@ def sync_deals(STATE, ctx):
     # prefix `property_` along with each field.
     # That's why bookmark_key is `property_hs_lastmodifieddate` so that we can mark it as automatic inclusion.
 
-    last_modified_date = 'hs_lastmodifieddate'
+    last_modified_date = V1_BOOKMARK_KEYS[1]
 
     # Tap was used to write bookmark using replication key `hs_lastmodifieddate`.
     # Now, as the replication key gets changed to "property_hs_lastmodifieddate", `get_start` function would return
@@ -837,12 +875,36 @@ def sync_deals(STATE, ctx):
     start = utils.strptime_with_tz(get_start(STATE, "deals", bookmark_key, older_bookmark_key=last_modified_date))
     max_bk_value = start
     LOGGER.info("sync_deals from %s", start)
-    params = {'limit': 100,
-              'includeAssociations': False,
-              'properties' : []}
 
     schema = load_schema("deals")
     singer.write_schema("deals", schema, ["dealId"], [bookmark_key], catalog.get('stream_alias'))
+
+    params, v3_fields = get_deals_params(mdata)
+    url = get_url('deals_all')
+
+    with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
+        # To handle records updated between start of the table sync and the end,
+        # store the current sync start in the state and not move the bookmark past this value.
+        sync_start_time = utils.now()
+        for row in gen_request(STATE, 'deals', url, params, 'deals', "hasMore", ["offset"], ["offset"], v3_fields=v3_fields):
+            modified_time = get_v1_modified_time(row['properties'], last_modified_date)
+            if modified_time and modified_time >= max_bk_value:
+                max_bk_value = modified_time
+
+            if not modified_time or modified_time >= start:
+                record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
+                singer.write_record("deals", record, catalog.get('stream_alias'), time_extracted=utils.now())
+
+    # Don't bookmark past the start of this sync to account for updated records during the sync.
+    new_bookmark = min(max_bk_value, sync_start_time)
+    STATE = singer.write_bookmark(STATE, 'deals', bookmark_key, utils.strftime(new_bookmark))
+    singer.write_state(STATE)
+    return STATE
+
+def get_deals_params(mdata):
+    params = {'limit': 100,
+              'includeAssociations': False,
+              'properties' : []}
 
     # Check if we should  include associations
     for key in mdata.keys():
@@ -868,36 +930,7 @@ def sync_deals(STATE, ctx):
                      if breadcrumb
                      and (mdata_map.get('selected') is True or has_selected_properties)
                      and any(prefix in breadcrumb[1] for prefix in V3_PREFIXES)]
-
-    url = get_url('deals_all')
-
-    with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
-        # To handle records updated between start of the table sync and the end,
-        # store the current sync start in the state and not move the bookmark past this value.
-        sync_start_time = utils.now()
-        for row in gen_request(STATE, 'deals', url, params, 'deals', "hasMore", ["offset"], ["offset"], v3_fields=v3_fields):
-            row_properties = row['properties']
-            modified_time = None
-            if last_modified_date in row_properties:
-                # Hubspot returns timestamps in millis
-                timestamp_millis = row_properties[last_modified_date]['timestamp'] / 1000.0
-                modified_time = datetime.datetime.fromtimestamp(timestamp_millis, datetime.timezone.utc)
-            elif 'createdate' in row_properties:
-                # Hubspot returns timestamps in millis
-                timestamp_millis = row_properties['createdate']['timestamp'] / 1000.0
-                modified_time = datetime.datetime.fromtimestamp(timestamp_millis, datetime.timezone.utc)
-            if modified_time and modified_time >= max_bk_value:
-                max_bk_value = modified_time
-
-            if not modified_time or modified_time >= start:
-                record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
-                singer.write_record("deals", record, catalog.get('stream_alias'), time_extracted=utils.now())
-
-    # Don't bookmark past the start of this sync to account for updated records during the sync.
-    new_bookmark = min(max_bk_value, sync_start_time)
-    STATE = singer.write_bookmark(STATE, 'deals', bookmark_key, utils.strftime(new_bookmark))
-    singer.write_state(STATE)
-    return STATE
+    return params, v3_fields
 
 
 def get_v3_records(url, params, path, more_key):
@@ -970,6 +1003,12 @@ def sync_v3_stream(STATE, ctx, stream_id, params, primary_key="id", bookmark_key
     singer.write_state(STATE)
     return STATE
 
+def get_tickets_params(catalog, mdata):
+    return {'limit': 100,
+            'associations': V3_REQUESTED_ASSOCIATIONS['tickets'],
+            'properties': get_selected_property_fields(catalog, mdata),
+            }
+
 def sync_tickets(STATE, ctx):
     """
     Function to sync `tickets` stream records
@@ -981,10 +1020,7 @@ def sync_tickets(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     stream_id = "tickets"
-    base_params = {'limit': 100,
-                    'associations': 'contact,company,deals',
-                    'properties': get_selected_property_fields(catalog, mdata),
-                    }
+    base_params = get_tickets_params(catalog, mdata)
     params = [
         {**base_params, 'archived': False},
         {**base_params, 'archived': True},
@@ -1491,6 +1527,13 @@ def sync_custom_objects(stream_id, primary_key, bookmark_key, catalog, STATE, pa
     return STATE
 
 
+def get_custom_object_params(catalog, mdata):
+    return {'limit': 100,
+            'associations': V3_REQUESTED_ASSOCIATIONS['custom_objects'],
+            'properties': get_selected_property_fields(catalog, mdata),
+            'archived': False
+            }
+
 def sync_custom_object_records(STATE, ctx, stream_id):
     """
     Function to sync records for each `custom_object` stream
@@ -1500,11 +1543,7 @@ def sync_custom_object_records(STATE, ctx, stream_id):
     primary_key = "id"
     bookmark_key = "updatedAt"
 
-    params = {'limit': 100,
-              'associations': 'emails,meetings,notes,tasks,calls,conversations,contacts,companies,deals,tickets',
-              'properties': get_selected_property_fields(catalog, mdata),
-              'archived': False
-              }
+    params = get_custom_object_params(catalog, mdata)
     return sync_custom_objects(stream_id, primary_key, bookmark_key, catalog, STATE, params, is_custom_object=True)
 
 
@@ -1550,7 +1589,7 @@ def generate_custom_streams(mode, catalog=None):
         catalog (dict): The catalog containing stream information.
 
     Returns:
-        List[dict] or List[str]: Returns list of custom streams (contains dictionary) in DISCOVER mode and a list of custom object names in SYNC mode.
+        List[dict] or Dict[str, str]: Returns list of custom streams (contains dictionary) in DISCOVER mode and the custom object stream names, each with its object type id, in SYNC mode.
     """
     custom_objects_schema_url = get_url("custom_objects_schema")
     standard_streams = [stream.tap_stream_id for stream in STREAMS]
@@ -1581,7 +1620,9 @@ def generate_custom_streams(mode, catalog=None):
 
     elif mode == "SYNC":
         rename_stream = lambda stream: f'custom_object_{stream}' if stream in standard_streams else stream
-        custom_objects = [rename_stream(custom_object["name"]) for custom_object in gen_request_custom_objects("custom_objects_schema", custom_objects_schema_url, {}, 'results', "paging")]
+        # The object type id is what the Webhooks Journal identifies the stream's records by.
+        custom_objects = {rename_stream(custom_object["name"]): custom_object.get("objectTypeId")
+                          for custom_object in gen_request_custom_objects("custom_objects_schema", custom_objects_schema_url, {}, 'results', "paging")}
         if len(custom_objects) > 0:
             for stream in catalog["streams"]:
                 if stream["tap_stream_id"] in custom_objects:
@@ -1635,6 +1676,34 @@ def deselect_unselected_fields(catalog):
                     LOGGER.info("Deselecting %s", breadcrumb['breadcrumb'][1])
                     breadcrumb['metadata']['selected'] = False
 
+def get_token_portal_id():
+    if CONFIG['token_expires'] is None:
+        acquire_access_token_from_refresh_token()
+    return TOKEN_PORTAL_ID
+
+def run_stream_sync(STATE, ctx, stream, custom_objects):
+    LOGGER.info('Syncing %s', stream.tap_stream_id)
+    STATE = singer.set_currently_syncing(STATE, stream.tap_stream_id)
+    singer.write_state(STATE)
+
+    try:
+        if stream.tap_stream_id in custom_objects:
+            STATE = stream.sync(STATE, ctx, stream.tap_stream_id)
+        else:
+            STATE = stream.sync(STATE, ctx) # pylint: disable=not-callable
+    except UriTooLongException as ex:
+        LOGGER.fatal(f"For stream - {stream.tap_stream_id}, please select fewer fields. "
+                     f"The current selection exceeds Hubspot's maximum character allowance.")
+        raise ex
+    return STATE
+
+def sync_stream(STATE, ctx, stream, custom_objects):
+    try:
+        return run_stream_sync(STATE, ctx, stream, custom_objects)
+    except SourceUnavailableException as ex:
+        LOGGER.error(sanitize_error_message(ex))
+    return STATE
+
 def do_sync(STATE, catalog):
     # If select_fields_by_default is not provided, default to True
     if CONFIG.get('select_fields_by_default') is False:
@@ -1650,27 +1719,28 @@ def do_sync(STATE, catalog):
     selected_streams = get_selected_streams(remaining_streams, ctx)
     LOGGER.info('Starting sync. Will sync these streams: %s',
                 [stream.tap_stream_id for stream in selected_streams])
+    # Imported here because it calls back into this module.
+    from tap_hubspot import journal_hydration # pylint: disable=import-outside-toplevel
+    journal_streams, journal_client = journal_hydration.get_journal_streams(
+        STATE, selected_streams, ctx, custom_objects)
+    journal_stream_ids = {stream.tap_stream_id for stream in journal_streams}
+    if journal_client:
+        STATE = webhooks_journal.delete_unused_subscriptions(STATE, journal_client, journal_streams)
+    journal_synced = False
     for stream in selected_streams:
         if stream.parent_tap_stream_id:
             # These streams are synced as part of their parent streams
             continue
 
-        LOGGER.info('Syncing %s', stream.tap_stream_id)
-        STATE = singer.set_currently_syncing(STATE, stream.tap_stream_id)
-        singer.write_state(STATE)
+        if stream.tap_stream_id in journal_stream_ids:
+            # The journal is shared by every journal stream, so they all sync together
+            # where the first of them would have synced.
+            if not journal_synced:
+                STATE = webhooks_journal.sync(STATE, journal_client, journal_streams)
+                journal_synced = True
+            continue
 
-        try:
-            if stream.tap_stream_id in custom_objects:
-                STATE = stream.sync(STATE, ctx, stream.tap_stream_id)
-            else:
-                STATE = stream.sync(STATE, ctx) # pylint: disable=not-callable
-        except SourceUnavailableException as ex:
-            error_message = str(ex).replace(CONFIG['access_token'] or CONFIG['api_key'], 10 * '*')
-            LOGGER.error(error_message)
-        except UriTooLongException as ex:
-            LOGGER.fatal(f"For stream - {stream.tap_stream_id}, please select fewer fields. "
-                         f"The current selection exceeds Hubspot's maximum character allowance.")
-            raise ex
+        STATE = sync_stream(STATE, ctx, stream, custom_objects)
     STATE = singer.set_currently_syncing(STATE, None)
     singer.write_state(STATE)
     LOGGER.info("Sync completed")
@@ -1792,6 +1862,8 @@ def main_impl():
 
     CONFIG['select_fields_by_default'] = (
         str(CONFIG.get('select_fields_by_default', 'true')).lower() != 'false')
+
+    CONFIG['webhooks_journal'] = webhooks_journal.parse_enabled(CONFIG.get('webhooks_journal'))
 
     if args.state:
         STATE.update(args.state)
