@@ -5,6 +5,7 @@ import copy
 import datetime
 import io
 import json
+import re
 import unittest
 import urllib.parse
 from unittest.mock import MagicMock, patch
@@ -18,8 +19,8 @@ from tap_hubspot import journal_hydration, webhooks_journal
 from tap_hubspot.journal_hydration import JournalRun
 from tap_hubspot.webhooks_journal import ObjectChanges
 from tap_hubspot.tests.unittests.journal_fakes import (
-    FakeClient, baseline_polled_streams, entry, event, journal_state, off, response, steady_client,
-    stored_ids, utc)
+    FakeClient, baseline_polled_streams, entry, event, journal_bookmark, journal_state, off, response,
+    steady_client, stored_ids, utc)
 
 
 ASSOCIATION_LIST_SCHEMA = {
@@ -87,22 +88,79 @@ def records_written(write_record):
     return [(c.args[0], c.args[1]) for c in write_record.call_args_list]
 
 
-class TestParseStreamList(unittest.TestCase):
+class TestParseEnabled(unittest.TestCase):
 
-    def test_accepts_a_list(self):
-        self.assertEqual(webhooks_journal.parse_stream_list(["contacts", " deals "]), ["contacts", "deals"])
+    def test_accepts_a_bool(self):
+        self.assertIs(webhooks_journal.parse_enabled(True), True)
+        self.assertIs(webhooks_journal.parse_enabled(False), False)
 
-    def test_accepts_a_comma_separated_string(self):
-        self.assertEqual(webhooks_journal.parse_stream_list("contacts, deals,,tickets "),
-                         ["contacts", "deals", "tickets"])
+    def test_accepts_true_and_false_strings_in_any_case(self):
+        for value, enabled in (("true", True), ("TRUE", True), ("True", True), ("false", False), ("FALSE", False)):
+            self.assertIs(webhooks_journal.parse_enabled(value), enabled, value)
 
-    def test_accepts_a_json_list_string(self):
-        self.assertEqual(webhooks_journal.parse_stream_list('["contacts", "companies"]'),
-                         ["contacts", "companies"])
+    def test_missing_means_off(self):
+        self.assertIs(webhooks_journal.parse_enabled(None), False)
 
-    def test_empty_values_mean_off(self):
-        for value in (None, "", "  ", []):
-            self.assertEqual(webhooks_journal.parse_stream_list(value), [])
+    def test_other_values_are_rejected(self):
+        for value in ("", "yes", "1", 1, 0, ["contacts"], "contacts,deals"):
+            with self.assertRaises(ValueError, msg=repr(value)):
+                webhooks_journal.parse_enabled(value)
+
+    @patch("tap_hubspot.do_discover")
+    @patch("singer.utils.parse_args")
+    def test_an_invalid_value_fails_the_run_before_it_starts(self, parse_args, discover):
+        saved_config = copy.deepcopy(tap_hubspot.CONFIG)
+        self.addCleanup(lambda: (tap_hubspot.CONFIG.clear(), tap_hubspot.CONFIG.update(saved_config)))
+        parse_args.return_value = MagicMock(config={"api_key": "pat-123", "start_date": "2020-01-01T00:00:00Z",
+                                                    "webhooks_journal": "yes"}, discover=True, state=None)
+        with self.assertRaisesRegex(ValueError, "webhooks_journal"):
+            tap_hubspot.main_impl()
+        discover.assert_not_called()
+
+    @patch("tap_hubspot.do_discover")
+    @patch("singer.utils.parse_args")
+    def test_a_string_value_is_stored_as_a_bool(self, parse_args, _discover):
+        saved_config = copy.deepcopy(tap_hubspot.CONFIG)
+        self.addCleanup(lambda: (tap_hubspot.CONFIG.clear(), tap_hubspot.CONFIG.update(saved_config)))
+        parse_args.return_value = MagicMock(config={"api_key": "pat-123", "start_date": "2020-01-01T00:00:00Z",
+                                                    "webhooks_journal": "TRUE"}, discover=True, state=None)
+        tap_hubspot.main_impl()
+        self.assertIs(tap_hubspot.CONFIG["webhooks_journal"], True)
+
+
+class TestJournalBookmark(unittest.TestCase):
+    """The journal keeps its state in bookmarks, under a key no stream id can be."""
+
+    # HubSpot's rule for custom object names.
+    CUSTOM_OBJECT_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*")
+
+    def test_no_stream_the_tap_can_emit_has_the_journal_key(self):
+        self.assertIsNone(self.CUSTOM_OBJECT_NAME.fullmatch(webhooks_journal.BOOKMARK_KEY))
+        names = ["contacts", "cars", "Z-1_x"]
+        catalog = {"streams": [{"tap_stream_id": stream_id} for stream_id in ("custom_object_contacts", "cars")]}
+        with patch("tap_hubspot.gen_request_custom_objects",
+                   return_value=[{"name": name, "objectTypeId": "2-1"} for name in names]), \
+             patch("tap_hubspot.STREAMS", list(tap_hubspot.STREAMS)):
+            custom_objects = tap_hubspot.generate_custom_streams("SYNC", catalog)
+            stream_ids = [stream.tap_stream_id for stream in tap_hubspot.STREAMS] + list(custom_objects)
+        self.assertIn("custom_object_contacts", stream_ids)
+        for stream_id in stream_ids:
+            self.assertTrue(stream_id[0].isalpha(), stream_id)
+        self.assertNotIn(webhooks_journal.BOOKMARK_KEY, stream_ids)
+
+    def test_cleaning_deprecated_bookmark_keys_leaves_the_journal_entry_alone(self):
+        journal = {"portal_id": 123, "offset": off("o0")}
+        state = {"bookmarks": {"contacts": {"last_sync_duration": 10},
+                               webhooks_journal.BOOKMARK_KEY: copy.deepcopy(journal)}}
+        tap_hubspot.clean_state(state)
+        self.assertEqual(state["bookmarks"], {"contacts": {}, webhooks_journal.BOOKMARK_KEY: journal})
+
+    def test_clearing_baseline_marks_skips_the_journal_entry(self):
+        state = journal_state(baseline_polled=["contacts"])
+        journal = copy.deepcopy(state["bookmarks"][webhooks_journal.BOOKMARK_KEY])
+        # pylint: disable=protected-access
+        webhooks_journal._clear_all_baseline_polled(state)
+        self.assertEqual(state["bookmarks"], {"contacts": {}, webhooks_journal.BOOKMARK_KEY: journal})
 
 
 class JournalConfigTestCase(unittest.TestCase):
@@ -114,7 +172,7 @@ class JournalConfigTestCase(unittest.TestCase):
                                    "refresh_token": "oauth-refresh-token", "redirect_uri": "https://example.com",
                                    "token_expires": datetime.datetime.utcnow() + datetime.timedelta(hours=1),
                                    "start_date": "2020-01-01T00:00:00Z",
-                                   "webhooks_journal_streams": "contacts,deals"})
+                                   "webhooks_journal": True})
 
         patcher = patch.object(tap_hubspot, "TOKEN_PORTAL_ID", 123)
         patcher.start()
@@ -141,7 +199,7 @@ class TestGetJournalStreams(JournalConfigTestCase):
     def ctx(self):
         return journal_ctx()
 
-    def test_opted_in_selected_streams_get_journal_streams(self, _check):
+    def test_supported_selected_streams_get_journal_streams(self, _check):
         selected = [tap_stream("contacts"), tap_stream("owners"), tap_stream("deals")]
         streams, client = journal_hydration.get_journal_streams({}, selected, self.ctx(), {})
         self.assertEqual([(s.tap_stream_id, s.object_type_id) for s in streams],
@@ -149,15 +207,31 @@ class TestGetJournalStreams(JournalConfigTestCase):
         self.assertEqual(client.portal_id, 123)
 
     def test_off_when_not_configured(self, check):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = None
         self.assertEqual(journal_hydration.get_journal_streams({}, [tap_stream("contacts")], self.ctx(), {}), ([], None))
         check.assert_not_called()
 
-    def test_unsupported_streams_are_polled_with_a_warning(self, _check):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = ["owners"]
-        with self.assertLogs(tap_hubspot.LOGGER, level="WARNING"):
-            result = journal_hydration.get_journal_streams({}, [tap_stream("owners")], self.ctx(), {})
+    def test_off_when_configured_false(self, check):
+        for value in (False, "false", "FALSE"):
+            tap_hubspot.CONFIG["webhooks_journal"] = value
+            self.assertEqual(journal_hydration.get_journal_streams({}, [tap_stream("contacts")], self.ctx(), {}),
+                             ([], None))
+        check.assert_not_called()
+
+    def test_a_true_string_turns_it_on(self, _check):
+        tap_hubspot.CONFIG["webhooks_journal"] = "True"
+        streams, _ = journal_hydration.get_journal_streams({}, [tap_stream("contacts")], self.ctx(), {})
+        self.assertEqual([s.tap_stream_id for s in streams], ["contacts"])
+
+    def test_streams_journal_mode_does_not_read_are_polled(self, check):
+        result = journal_hydration.get_journal_streams({}, [tap_stream("owners")], self.ctx(), {})
         self.assertEqual(result, ([], None))
+        check.assert_not_called()
+
+    def test_custom_objects_without_an_object_type_id_are_polled(self, _check):
+        streams, _ = journal_hydration.get_journal_streams({}, [tap_stream("cars"), tap_stream("deals")],
+                                                           self.ctx(), {"cars": None})
+        self.assertEqual([s.tap_stream_id for s in streams], ["deals"])
 
     def test_each_sync_shares_one_new_run_across_its_streams(self, _check):
         with patch.object(journal_hydration, "make_journal_stream",
@@ -171,7 +245,6 @@ class TestGetJournalStreams(JournalConfigTestCase):
         self.assertEqual(runs[2], JournalRun())
 
     def test_custom_objects_use_the_object_type_id_from_the_schemas_response(self, _check):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = ["cars"]
         streams, _ = journal_hydration.get_journal_streams({}, [tap_stream("cars")], self.ctx(), {"cars": "2-555"})
         self.assertEqual(streams[0].object_type_id, "2-555")
 
@@ -197,14 +270,12 @@ class TestGetJournalStreams(JournalConfigTestCase):
         self.assertIn("BAD_CLIENT_ID", "".join(logs.output))
 
     def test_journal_streams_carry_their_associated_types(self, _check):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts,companies"
         streams, _ = journal_hydration.get_journal_streams({}, [tap_stream("contacts"), tap_stream("companies")],
                                                            journal_ctx(), {})
         self.assertEqual({s.tap_stream_id: s.associated_object_type_ids for s in streams},
                          {"contacts": ("0-3", "0-5"), "companies": ()})
 
     def test_journal_streams_carry_the_keys_polling_reads_their_bookmarks_from(self, _check):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts,companies,deals,cars"
         selected = [tap_stream("contacts"), tap_stream("companies"), tap_stream("deals"), tap_stream("cars")]
         streams, _ = journal_hydration.get_journal_streams({}, selected, self.ctx(), {"cars": "2-555"})
         self.assertEqual({s.tap_stream_id: s.bookmark_keys for s in streams},
@@ -235,8 +306,8 @@ class TestDoSyncWiring(JournalConfigTestCase):
         streams[1].sync.assert_called_once()
         streams[2].sync.assert_not_called()
 
-    def test_streams_not_opted_in_sync_exactly_as_before(self, _check, journal_sync, _custom, _ws):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+    def test_journal_mode_off_syncs_exactly_as_before(self, _check, journal_sync, _custom, _ws):
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         streams = [tap_stream("contacts"), tap_stream("owners"), tap_stream("deals")]
         with patch("tap_hubspot.STREAMS", streams):
             tap_hubspot.do_sync({}, self.catalog())
@@ -813,7 +884,7 @@ class TestHydration(JournalConfigTestCase):
 
         with api.patched(), self.assertRaises(journal_hydration.BatchReadException):
             webhooks_journal.sync(state, client, [journal_stream])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o0"))
         self.assertEqual(baseline_polled_streams(state), ["contacts"])
 
 
@@ -1046,7 +1117,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
         return [tap_stream("contacts"), tap_stream("owners"), tap_stream("deals")]
 
     def test_journal_mode_off_deletes_the_stored_subscriptions_and_polls(self, check, delete, journal_sync, _c, _ws):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         state = journal_state(baseline_polled=["contacts"], subscriptions={"0-1": 101})
         streams = self.streams()
         with patch("tap_hubspot.STREAMS", streams):
@@ -1060,7 +1131,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
         streams[0].sync.assert_called_once()
 
     def test_journal_mode_off_with_nothing_stored_never_requests_a_token(self, check, delete, _js, _c, _ws):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         with patch("tap_hubspot.STREAMS", self.streams()):
             tap_hubspot.do_sync({}, self.catalog())
         check.assert_not_called()
@@ -1084,7 +1155,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
         self.assertEqual([s.tap_stream_id for s in journal_sync.call_args.args[2]], ["contacts"])
 
     def test_failed_delete_does_not_fail_the_sync(self, _check, delete, _js, _c, _ws):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         delete.side_effect = webhooks_journal.WebhooksJournalException("HTTP 500")
         state = journal_state(subscriptions={"0-1": 101})
         streams = self.streams()
@@ -1094,7 +1165,7 @@ class TestUnusedSubscriptionsInSync(JournalConfigTestCase):
         streams[0].sync.assert_called_once()
 
     def test_subscriptions_are_kept_when_the_journal_cant_be_used(self, check, delete, _js, _c, _ws):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         tap_hubspot.CONFIG["api_key"] = "pat-123"
         state = journal_state(subscriptions={"0-1": 101})
         with patch("tap_hubspot.STREAMS", self.streams()), \
@@ -1285,7 +1356,7 @@ class TestJournalPollsStartOver(JournalConfigTestCase):
 
     @patch("singer.write_state")
     def test_polling_only_runs_still_resume_from_the_page_offset(self, _write_state):
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         seen = []
         stream = tap_hubspot.Stream("deals", MagicMock(side_effect=lambda state, ctx: seen.append(
             copy.deepcopy(state)) or state), ["dealId"], "property_hs_lastmodifieddate", "INCREMENTAL")
@@ -1499,7 +1570,7 @@ class TestJournalModeEndToEnd(JournalConfigTestCase):
 
     def setUp(self):
         super().setUp()
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = "contacts"
+        tap_hubspot.CONFIG["webhooks_journal"] = True
         self.crm = FakeCrmServer()
         self.crm.put_contact("101", "2026-11-29T10:00:00.000Z", "a@example.com", tickets=["9"])
         self.crm.put_contact("102", "2026-11-29T11:00:00.000Z", "b@example.com")
@@ -1537,13 +1608,13 @@ class TestJournalModeEndToEnd(JournalConfigTestCase):
                           ("contacts", "103", "c@example.com")])
         self.assertEqual(state, {
             "currently_syncing": None,
-            "bookmarks": {"contacts": {"updatedAt": "2026-11-29T11:00:00.000000Z",
-                                       webhooks_journal.BASELINE_POLLED_KEY: True}},
-            webhooks_journal.STATE_KEY: {
-                "portal_id": 123, "offset": off("pinned"),
-                webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T12:00:00.000000Z"),
-                webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
-                    "0-1": {"id": 1001, "verified_at": "2026-11-30T12:00:00.000000Z"}}}})
+            "bookmarks": {
+                "contacts": {"updatedAt": "2026-11-29T11:00:00.000000Z", webhooks_journal.BASELINE_POLLED_KEY: True},
+                webhooks_journal.BOOKMARK_KEY: {
+                    "portal_id": 123, "offset": off("pinned"),
+                    webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T12:00:00.000000Z"),
+                    webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
+                        "0-1": {"id": 1001, "verified_at": "2026-11-30T12:00:00.000000Z"}}}}})
 
         self.crm.contacts["101"].update(updatedAt="2026-11-30T12:30:00.000Z", email="a2@example.com")
         del self.crm.contacts["102"]
@@ -1566,15 +1637,15 @@ class TestJournalModeEndToEnd(JournalConfigTestCase):
                          {"results": [{"id": "9", "type": "contact_to_ticket"}]})
         self.assertEqual(state, {
             "currently_syncing": None,
-            "bookmarks": {"contacts": {"updatedAt": "2026-11-30T12:27:00.000000Z",
-                                       webhooks_journal.BASELINE_POLLED_KEY: True}},
-            webhooks_journal.STATE_KEY: {
-                "portal_id": 123, "offset": off("o1"),
-                webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T13:00:00.000000Z"),
-                webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
-                    "0-1": {"id": 1001, "verified_at": "2026-11-30T13:00:00.000000Z"}}}})
+            "bookmarks": {
+                "contacts": {"updatedAt": "2026-11-30T12:27:00.000000Z", webhooks_journal.BASELINE_POLLED_KEY: True},
+                webhooks_journal.BOOKMARK_KEY: {
+                    "portal_id": 123, "offset": off("o1"),
+                    webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY: self.subscriptions("2026-11-30T13:00:00.000000Z"),
+                    webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY: {
+                        "0-1": {"id": 1001, "verified_at": "2026-11-30T13:00:00.000000Z"}}}}})
 
-        tap_hubspot.CONFIG["webhooks_journal_streams"] = None
+        tap_hubspot.CONFIG["webhooks_journal"] = False
         polled, _ = self.run_sync({}, self.SECOND_RUN)
         polled_by_id = {record["id"]: (stream_id, record) for stream_id, record in self.records(polled)}
         self.assertEqual(journal_records, [polled_by_id["101"], polled_by_id["103"]])

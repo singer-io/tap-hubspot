@@ -81,7 +81,7 @@ CONFIG = {
     "hapikey": None,
     "include_inactives": None,
     "select_fields_by_default": None,
-    "webhooks_journal_streams": None,
+    "webhooks_journal": None,
 }
 
 # The portal the OAuth token belongs to, from the token response. Kept out of
@@ -1840,6 +1840,8 @@ def main_impl():
 
     CONFIG['select_fields_by_default'] = (
         str(CONFIG.get('select_fields_by_default', 'true')).lower() != 'false')
+
+    CONFIG['webhooks_journal'] = webhooks_journal.parse_enabled(CONFIG.get('webhooks_journal'))
 
     if args.state:
         STATE.update(args.state)

@@ -13,8 +13,8 @@ import singer
 from tap_hubspot import webhooks_journal
 from tap_hubspot.webhooks_journal import JournalStream
 from tap_hubspot.tests.unittests.journal_fakes import (
-    FakeClient, PENDING, baseline_polled_streams, entry, event, fake_stream, journal_state, off, real_client,
-    response)
+    FakeClient, PENDING, baseline_polled_streams, entry, event, fake_stream, journal_bookmark, journal_state, off,
+    real_client, response)
 
 
 def write_object_subscription(client, object_type_id):
@@ -582,7 +582,7 @@ class TestEmptyBatchAfterAnOffset(unittest.TestCase):
         state = self.sync(client, log)
 
         self.assertEqual(log, [("poll", "contacts")])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("latest"))
         self.assertEqual(baseline_polled_streams(state), ["contacts"])
         self.assertEqual(self.requested(client)[1:], [self.BATCH_URL, self.NEXT_URL,
                                                       webhooks_journal.JOURNAL_URL + "/latest"])
@@ -594,7 +594,7 @@ class TestEmptyBatchAfterAnOffset(unittest.TestCase):
         state = self.sync(client, log)
 
         self.assertEqual(log, [])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o0"))
         self.assertEqual(baseline_polled_streams(state), ["contacts"])
         self.assertEqual(self.requested(client)[1:], [self.BATCH_URL, self.NEXT_URL])
 

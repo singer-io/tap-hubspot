@@ -598,15 +598,11 @@ def get_journal_associated_object_type_ids(stream_id, ctx):
 
 
 def get_journal_stream_ids(selected_streams, custom_objects):
-    """The selected streams opted in to journal mode that can be read from the journal."""
-    requested = webhooks_journal.parse_stream_list(tap.CONFIG.get('webhooks_journal_streams'))
-    supported = [stream_id for stream_id in requested
-                 if stream_id in JOURNAL_SPECS or (stream_id in custom_objects and custom_objects[stream_id])]
-    unsupported = [stream_id for stream_id in requested if stream_id not in supported]
-    if unsupported:
-        LOGGER.warning("Webhooks Journal: %s can't be read from the journal and will be polled",
-                       ", ".join(unsupported))
-    return [stream.tap_stream_id for stream in selected_streams if stream.tap_stream_id in supported]
+    """The selected streams that can be read from the journal, when journal mode is on."""
+    if not webhooks_journal.parse_enabled(tap.CONFIG.get('webhooks_journal')):
+        return []
+    return [stream.tap_stream_id for stream in selected_streams
+            if stream.tap_stream_id in JOURNAL_SPECS or custom_objects.get(stream.tap_stream_id)]
 
 
 def get_journal_client():
@@ -631,7 +627,7 @@ def get_journal_client():
 
 def get_journal_streams(STATE, selected_streams, ctx, custom_objects):
     """
-    The selected streams opted in to journal mode, and a client for the journal
+    The selected streams journal mode reads, and a client for the journal
     when it is usable this run and there are journal streams, or subscriptions
     in the state that may need deleting. Otherwise the client is None.
     custom_objects is generate_custom_streams' {stream id: object type id}.

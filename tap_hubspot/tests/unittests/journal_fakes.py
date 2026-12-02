@@ -56,22 +56,27 @@ def stored(subscriptions, verified_at=VERIFIED_AT):
             for object_type_id, subscription_id in subscriptions.items()}
 
 
+def journal_bookmark(state):
+    """The journal's own entry in the state's bookmarks."""
+    return state["bookmarks"][webhooks_journal.BOOKMARK_KEY]
+
+
 def stored_ids(state, key=webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY):
     return {object_type_id: entry["id"]
-            for object_type_id, entry in state[webhooks_journal.STATE_KEY].get(key, {}).items()}
+            for object_type_id, entry in journal_bookmark(state).get(key, {}).items()}
 
 
 def journal_state(offset=off("o0"), baseline_polled=(), portal_id=123, subscriptions=STEADY_SUBSCRIPTIONS,
                   association_subscriptions=None, **fields):
     """State after earlier journal syncs: each baseline-polled stream is marked in its bookmarks."""
-    state = {webhooks_journal.STATE_KEY: dict({"portal_id": portal_id, "offset": offset}, **fields)}
+    journal = dict({"portal_id": portal_id, "offset": offset}, **fields)
     if subscriptions is not None:
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = stored(subscriptions)
+        journal[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = stored(subscriptions)
     if association_subscriptions is not None:
-        state[webhooks_journal.STATE_KEY][webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY] = stored(
-            association_subscriptions)
+        journal[webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY] = stored(association_subscriptions)
+    state = {"bookmarks": {webhooks_journal.BOOKMARK_KEY: journal}}
     for stream_id in baseline_polled:
-        state.setdefault("bookmarks", {})[stream_id] = {webhooks_journal.BASELINE_POLLED_KEY: True}
+        state["bookmarks"][stream_id] = {webhooks_journal.BASELINE_POLLED_KEY: True}
     return state
 
 
@@ -227,7 +232,7 @@ def fake_stream(log, stream_id, object_type_id, emit=None, poll_error=None, book
         return state
 
     def default_emit(state, changes, ceiling):
-        log.append(("emit", stream_id, changes, ceiling, state[webhooks_journal.STATE_KEY].get("offset")))
+        log.append(("emit", stream_id, changes, ceiling, journal_bookmark(state).get("offset")))
         return state
 
     return JournalStream(stream_id, object_type_id, poll or default_poll, restart_poll, emit or default_emit, bookmark_keys,

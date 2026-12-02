@@ -6,9 +6,10 @@ through each stream's existing endpoints, so a stream in journal mode emits
 the same records, schema and bookmarks as polling does.
 
 This module knows nothing about CRM endpoints: the tap hands it one
-JournalStream per opted-in stream, carrying the stream's polling sync and the
+JournalStream per journal stream, carrying the stream's polling sync and the
 function that turns collapsed changes into emitted records.
 """
+import collections
 import copy
 import datetime
 import json
@@ -42,7 +43,9 @@ OBJECT_ACTIONS = ["CREATE", "UPDATE", "DELETE", "MERGE", "RESTORE"]
 CHANGED_ACTIONS = frozenset(OBJECT_ACTIONS) - {"DELETE"}
 ASSOCIATION_ACTIONS = ["ASSOCIATION_ADDED", "ASSOCIATION_REMOVED"]
 
-STATE_KEY = "webhooks_journal"
+# The journal's own state is a pseudo-stream entry in bookmarks. Custom object
+# names must start with a letter, so no stream id can start with an underscore.
+BOOKMARK_KEY = "_webhooks_journal"
 PORTAL_ID_KEY = "portal_id"
 OFFSET_KEY = "offset"
 CONFIRMED_EMPTY_KEY = "confirmed_empty_at"
@@ -115,20 +118,17 @@ class MissingScopeException(WebhooksJournalException):
     """The app may not subscribe to an object type it can't read on the portal."""
 
 
-def parse_stream_list(value):
+def parse_enabled(value):
     """
-    Accept a JSON list, a JSON-encoded list string, or a comma-separated string,
-    since some runners pass every config value as a string.
+    Whether the webhooks_journal config value turns journal mode on. Accepts a
+    bool or "true"/"false" in any case, since some runners pass every config
+    value as a string. Missing means off.
     """
-    if value is None:
-        return []
-    if isinstance(value, str):
-        value = value.strip()
-        if value.startswith("["):
-            value = json.loads(value)
-        else:
-            value = value.split(",")
-    return [str(stream).strip() for stream in value if str(stream).strip()]
+    if value is None or isinstance(value, bool):
+        return value is True
+    if str(value).lower() not in ("true", "false"):
+        raise ValueError("Invalid value for webhooks_journal. It should be either 'true' or 'false'.")
+    return str(value).lower() == "true"
 
 
 def redact(message, secrets=()):
@@ -628,7 +628,11 @@ def _has_associations(stream):
 
 
 def _journal_state(STATE):
-    return STATE[STATE_KEY]
+    return STATE["bookmarks"][BOOKMARK_KEY]
+
+
+def _stored_journal_state(STATE):
+    return STATE.get("bookmarks", {}).get(BOOKMARK_KEY)
 
 
 def _validate_journal_state(STATE, portal_id):
@@ -636,7 +640,7 @@ def _validate_journal_state(STATE, portal_id):
     Drop journal state that is malformed or belongs to another portal, so later
     reads can trust it. Returns the journal state, or None when there is none.
     """
-    journal_state = STATE.get(STATE_KEY)
+    journal_state = _stored_journal_state(STATE)
     if isinstance(journal_state, dict) and journal_state.get(PORTAL_ID_KEY) == portal_id:
         for kind in SUBSCRIPTION_KINDS:
             if not isinstance(journal_state.get(kind.state_key, {}), dict):
@@ -650,7 +654,7 @@ def _validate_journal_state(STATE, portal_id):
                        "subscriptions are forgotten, not deleted.", journal_state.get(PORTAL_ID_KEY), portal_id)
     elif journal_state is not None:
         LOGGER.warning("Webhooks Journal: state is not a JSON object; starting over")
-    STATE.pop(STATE_KEY, None)
+    STATE.get("bookmarks", {}).pop(BOOKMARK_KEY, None)
     # A baseline poll only counts together with the offset pinned before it.
     _clear_all_baseline_polled(STATE)
     return None
@@ -658,7 +662,7 @@ def _validate_journal_state(STATE, portal_id):
 
 def _start_journal_state(STATE, portal_id):
     if _validate_journal_state(STATE, portal_id) is None:
-        STATE[STATE_KEY] = {PORTAL_ID_KEY: portal_id}
+        singer.write_bookmark(STATE, BOOKMARK_KEY, PORTAL_ID_KEY, portal_id)
 
 
 def _is_baseline_polled(STATE, stream_id):
@@ -690,7 +694,7 @@ def _clear_baseline_polled(STATE, stream_id):
 
 def _clear_all_baseline_polled(STATE, keep=()):
     for stream_id, bookmark in STATE.get("bookmarks", {}).items():
-        if stream_id not in keep:
+        if stream_id not in keep and stream_id != BOOKMARK_KEY:
             _clear_baseline_marks(bookmark)
 
 
@@ -734,7 +738,7 @@ def _poll(STATE, stream):
 
 
 def has_subscriptions(STATE):
-    journal_state = STATE.get(STATE_KEY)
+    journal_state = _stored_journal_state(STATE)
     return isinstance(journal_state, dict) and any(
         journal_state.get(kind.state_key) for kind in SUBSCRIPTION_KINDS)
 
@@ -968,7 +972,7 @@ def delete_unused_subscriptions(STATE, client, streams):
     the journal for, and a stream that comes back finds its subscription gone and
     writes it, which clears its mark.
     """
-    had_journal_state = STATE_KEY in STATE
+    had_journal_state = BOOKMARK_KEY in STATE.get("bookmarks", {})
     journal_state = _validate_journal_state(STATE, client.portal_id)
     if journal_state is None:
         if had_journal_state:
@@ -1195,6 +1199,10 @@ def _emit_chunk(STATE, changes, latest, streams_by_type, read_started):
 
 
 def _consume(STATE, client, streams):
+    """
+    Returns (STATE, {stream id: (changed ids read, deleted ids read)}) for the
+    streams that were still readable at the end.
+    """
     streams_by_type = {stream.object_type_id: stream for stream in streams}
     read_started = {}
     read_offsets = set()
@@ -1214,7 +1222,9 @@ def _consume(STATE, client, streams):
         singer.write_state(STATE)
         if len(entries) < ENTRIES_PER_CHUNK:
             break
-    return STATE
+    read = collections.Counter((object_type_id, bucket) for object_type_id, bucket, _ in read_started)
+    return STATE, {stream.tap_stream_id: (read[(type_id, "changed")], read[(type_id, "deleted")])
+                   for type_id, stream in streams_by_type.items()}
 
 
 def _all_subscriptions(STATE):
@@ -1273,29 +1283,50 @@ def _set_up_subscriptions(STATE, client, streams):
 
 def sync(STATE, client, streams):
     """
-    Sync the opted-in streams from the journal. A stream whose subscription
-    can't be set up, or doesn't become active in time, is polled instead. Call
-    client.check_available() first: once this starts, journal errors fail the
-    sync like any other API error.
+    Sync the journal streams. A stream whose subscription can't be set up, or
+    doesn't become active in time, is polled instead. Ends with one log line
+    saying how each stream was handled. Call client.check_available() first:
+    once this starts, journal errors fail the sync like any other API error.
     """
     _start_journal_state(STATE, client.portal_id)
     STATE, ready = _set_up_subscriptions(STATE, client, streams)
+    outcomes = {stream.tap_stream_id: "polled instead (subscription not ready)"
+                for stream in streams}
 
     # A stream whose events weren't consumed for some offsets needs a new
     # baseline poll before its events can be trusted.
     _clear_all_baseline_polled(STATE, keep={stream.tap_stream_id for stream in ready})
-    if not ready:
-        return STATE
+    if ready:
+        STATE = _sync_ready(STATE, client, ready, outcomes)
+    LOGGER.info("Webhooks Journal: run summary: %s", "; ".join(
+        "{}: {}".format(stream_id, outcome) for stream_id, outcome in outcomes.items()))
+    return STATE
 
+
+def _sync_ready(STATE, client, ready, outcomes):
+    """
+    Read the journal for the streams whose subscriptions are in use, noting in
+    `outcomes` how each went.
+    """
     if OFFSET_KEY not in _journal_state(STATE):
         STATE = _pin_latest_offset(STATE, client)
+    baseline = {stream.tap_stream_id for stream in ready
+                if not _is_baseline_polled(STATE, stream.tap_stream_id)}
     STATE, readable = _baseline_poll(STATE, ready)
+    for stream in ready:
+        outcomes[stream.tap_stream_id] = "skipped (stream unavailable)"
 
     try:
-        STATE = _consume(STATE, client, readable)
+        STATE, ids_read = _consume(STATE, client, readable)
     except JournalOffsetNotFoundException as exc:
         LOGGER.warning("Webhooks Journal: %s. Changes since then may have aged out, so every "
                        "journal stream gets a baseline poll from its bookmark again.", client.redact(exc))
         STATE = _pin_latest_offset(STATE, client)
-        STATE, _ = _baseline_poll(STATE, ready)
+        STATE, polled = _baseline_poll(STATE, ready)
+        for stream in polled:
+            outcomes[stream.tap_stream_id] = "baseline-polled again (offset aged out)"
+        return STATE
+    for stream_id, (changed, deleted) in ids_read.items():
+        outcomes[stream_id] = "{}{} changed and {} deleted ids read from the journal".format(
+            "baseline-polled, then " if stream_id in baseline else "", changed, deleted)
     return STATE

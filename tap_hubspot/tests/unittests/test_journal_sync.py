@@ -13,7 +13,8 @@ from tap_hubspot import webhooks_journal
 from tap_hubspot.webhooks_journal import JournalStream, ObjectChanges
 from tap_hubspot.tests.unittests.journal_fakes import (
     FakeClient, PAGE_OFFSET_KEY, PENDING, VERIFIED_AT, association_event, baseline_polled_streams, entry, event,
-    fake_stream, journal_state, off, real_client, steady_client, steady_id, stored, stored_ids, utc)
+    fake_stream, journal_bookmark, journal_state, off, real_client, steady_client, steady_id, stored, stored_ids,
+    utc)
 
 
 def stored_association_ids(state):
@@ -65,7 +66,7 @@ class TestJournalSync(JournalSyncTestCase):
         self.assertEqual(log, [("subscribe", "0-1"), ("subscribe", "0-3"), ("latest",),
                                ("poll", "contacts"), ("poll", "deals"),
                                ("entries_after", off("latest"))])
-        journal = dict(state[webhooks_journal.STATE_KEY])
+        journal = dict(journal_bookmark(state))
         self.assertEqual(stored_ids(state), {"0-1": 1000, "0-3": 1001})
         del journal[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]
         self.assertEqual(journal, {"portal_id": 123, "offset": off("latest")})
@@ -85,7 +86,7 @@ class TestJournalSync(JournalSyncTestCase):
         emits = [item for item in log if item[0] == "emit"]
         self.assertEqual(emits, [("emit", "contacts", ObjectChanges(["1", "2"], ["3"]),
                                   utc(2026, 11, 1, 10, 5), off("o0"))])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o2"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o2"))
         self.assertNotIn(("poll", "contacts"), log)
         self.assertTrue(write_state.called)
 
@@ -100,7 +101,7 @@ class TestJournalSync(JournalSyncTestCase):
 
         with self.assertRaises(RuntimeError):
             webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1", failing_emit)])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o0"))
 
     def test_full_pages_keep_reading_from_the_newest_offset(self, _write_state):
         log = []
@@ -113,7 +114,7 @@ class TestJournalSync(JournalSyncTestCase):
 
         reads = [item for item in log if item[0] == "entries_after"]
         self.assertEqual(reads, [("entries_after", off("o-start")), ("entries_after", off("o99"))])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("last"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("last"))
 
     def test_aged_out_offset_repins_latest_and_polls_every_journal_stream_again(self, _write_state):
         log = []
@@ -127,7 +128,7 @@ class TestJournalSync(JournalSyncTestCase):
 
         self.assertEqual(log[2:], [("entries_after", off("o-old")), ("latest",),
                                    ("poll", "contacts"), ("poll", "deals")])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("new"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("new"))
         self.assertEqual(baseline_polled_streams(state), ["contacts", "deals"])
 
     def test_empty_journal_when_pinned_reads_from_earliest(self, _write_state):
@@ -136,7 +137,7 @@ class TestJournalSync(JournalSyncTestCase):
         state = webhooks_journal.sync({}, client, [fake_stream(log, "contacts", "0-1")])
 
         self.assertEqual(log[-1], ("entries_after", None))
-        self.assertIsNone(state[webhooks_journal.STATE_KEY]["offset"])
+        self.assertIsNone(journal_bookmark(state)["offset"])
 
     def test_failed_subscription_polls_the_stream_and_clears_its_baseline_poll(self, _write_state):
         log = []
@@ -153,7 +154,7 @@ class TestJournalSync(JournalSyncTestCase):
         self.assertNotIn(("poll", "contacts"), log)
         self.assertEqual(baseline_polled_streams(state), ["contacts"])
 
-    def test_stream_not_opted_in_any_more_must_be_polled_again_before_rejoining(self, _write_state):
+    def test_stream_that_left_journal_mode_must_be_polled_again_before_rejoining(self, _write_state):
         log = []
         state = journal_state(baseline_polled=["contacts", "tickets"])
         state = webhooks_journal.sync(state, steady_client(log), [fake_stream(log, "contacts", "0-1")])
@@ -173,7 +174,7 @@ class TestJournalSync(JournalSyncTestCase):
                                                           fake_stream(log, "deals", "0-3")])
 
         self.assertEqual(baseline_polled_streams(state), ["deals"])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o1"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o1"))
         self.assertEqual([item[1] for item in log if item[0] == "emit"], ["deals"])
 
     def test_state_for_another_portal_starts_over(self, _write_state):
@@ -183,7 +184,7 @@ class TestJournalSync(JournalSyncTestCase):
             state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1")])
         self.assertIn(("latest",), log)
         self.assertIn(("poll", "contacts"), log)
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["portal_id"], 123)
+        self.assertEqual(journal_bookmark(state)["portal_id"], 123)
 
     def test_reset_table_polls_that_stream_from_the_start_again(self, _write_state):
         log = []
@@ -211,7 +212,7 @@ class TestJournalSync(JournalSyncTestCase):
 
         self.assertEqual(baseline_polled_streams(state), ["deals"])
         self.assertEqual([item[1] for item in log if item[0] == "emit"], ["deals"])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o1"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o1"))
 
     def test_ceiling_is_the_newest_event_of_each_streams_own_object_type(self, _write_state):
         log = []
@@ -232,13 +233,41 @@ def iso(moment):
 
 
 @patch("singer.write_state")
+class TestRunSummary(JournalSyncTestCase):
+
+    def test_logs_how_each_journal_stream_was_handled(self, _write_state):
+        log = []
+        client = steady_client(log, pages=[[entry(off("o1"), "u1")]])
+        client.failing_subscriptions = {"0-2"}
+        client.files = {"u1": {"journalEvents": [event("UPDATE", 1), event("DELETE", 2), event("UPDATE", 4, "0-3"),
+                                                 event("UPDATE", 9, "0-5")]}}
+        state = journal_state(baseline_polled=["contacts", "tickets"])
+
+        def unavailable(state, changes, ceiling):
+            raise webhooks_journal.StreamUnavailableException("HTTP 403")
+
+        streams = [fake_stream(log, "contacts", "0-1"), fake_stream(log, "companies", "0-2"),
+                   fake_stream(log, "deals", "0-3"), fake_stream(log, "tickets", "0-5", unavailable)]
+        with self.assertLogs(webhooks_journal.LOGGER, level="INFO") as logs:
+            webhooks_journal.sync(state, client, streams)
+
+        summaries = [line for line in logs.output if "run summary" in line]
+        self.assertEqual(summaries, [
+            "INFO:root:Webhooks Journal: run summary: "
+            "contacts: 1 changed and 1 deleted ids read from the journal; "
+            "companies: polled instead (subscription not ready); "
+            "deals: baseline-polled, then 1 changed and 0 deleted ids read from the journal; "
+            "tickets: skipped (stream unavailable)"])
+
+
+@patch("singer.write_state")
 class TestEmptyJournal(JournalSyncTestCase):
 
     def test_pinning_an_empty_journal_records_when_it_was_seen_empty(self, _write_state):
         before = singer.utils.now()
         state = webhooks_journal.sync({}, FakeClient([], latest=None), [fake_stream([], "contacts", "0-1")])
         confirmed = singer.utils.strptime_to_utc(
-            state[webhooks_journal.STATE_KEY][webhooks_journal.CONFIRMED_EMPTY_KEY])
+            journal_bookmark(state)[webhooks_journal.CONFIRMED_EMPTY_KEY])
         self.assertGreaterEqual(confirmed, before.replace(microsecond=0))
 
     def test_still_empty_journal_refreshes_when_it_was_seen_empty(self, _write_state):
@@ -250,7 +279,7 @@ class TestEmptyJournal(JournalSyncTestCase):
 
         self.assertEqual(log[-1], ("entries_after", None))
         self.assertNotIn(("poll", "contacts"), log)
-        confirmed = state[webhooks_journal.STATE_KEY][webhooks_journal.CONFIRMED_EMPTY_KEY]
+        confirmed = journal_bookmark(state)[webhooks_journal.CONFIRMED_EMPTY_KEY]
         self.assertGreater(singer.utils.strptime_to_utc(confirmed), seen)
 
     def test_journal_seen_empty_longer_ago_than_retention_polls_again_and_pins(self, _write_state):
@@ -264,8 +293,8 @@ class TestEmptyJournal(JournalSyncTestCase):
             state = webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1")])
 
         self.assertEqual(log[1:], [("latest",), ("poll", "contacts")])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("new"))
-        self.assertNotIn(webhooks_journal.CONFIRMED_EMPTY_KEY, state[webhooks_journal.STATE_KEY])
+        self.assertEqual(journal_bookmark(state)["offset"], off("new"))
+        self.assertNotIn(webhooks_journal.CONFIRMED_EMPTY_KEY, journal_bookmark(state))
         self.assertEqual(baseline_polled_streams(state), ["contacts"])
 
     def test_no_offset_without_a_time_seen_empty_counts_as_aged_out(self, _write_state):
@@ -284,8 +313,8 @@ class TestEmptyJournal(JournalSyncTestCase):
 
         state = webhooks_journal.sync(state, client, [fake_stream(log, "contacts", "0-1")])
 
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o1"))
-        self.assertNotIn(webhooks_journal.CONFIRMED_EMPTY_KEY, state[webhooks_journal.STATE_KEY])
+        self.assertEqual(journal_bookmark(state)["offset"], off("o1"))
+        self.assertNotIn(webhooks_journal.CONFIRMED_EMPTY_KEY, journal_bookmark(state))
 
 
 class Killed(Exception):
@@ -331,7 +360,7 @@ class TestInterruptedBaselinePoll(JournalSyncTestCase):
 
         started = {webhooks_journal.BASELINE_POLL_STARTED_KEY: True}
         self.assertEqual(polled, [(started, started)])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("latest"))
 
     def test_baseline_poll_killed_part_way_resumes_on_the_next_run(self):
         client = FakeClient([])
@@ -356,7 +385,7 @@ class TestInterruptedBaselinePoll(JournalSyncTestCase):
 
                 started = {webhooks_journal.BASELINE_POLL_STARTED_KEY: True}
                 self.assertEqual(polled, [(started, started)])
-                self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+                self.assertEqual(journal_bookmark(state)["offset"], off("latest"))
 
     def test_poll_instead_of_the_journal_resumes_and_the_next_baseline_poll_starts_over(self):
         client = steady_client([])
@@ -731,7 +760,7 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
     def test_stored_id_the_server_would_not_issue_is_dropped_without_a_request(self, _write_state):
         log = []
         state = journal_state(subscriptions=None)
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-3": {"id": "1/../2"}}
+        journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-3": {"id": "1/../2"}}
         state = webhooks_journal.delete_unused_subscriptions(state, steady_client(log), [fake_stream([], "contacts", "0-1")])
         self.assertEqual(log, [])
         self.assertEqual(stored_ids(state), {})
@@ -744,7 +773,7 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
                 [fake_stream([], "contacts", "0-1")])
         self.assertEqual(log, [])
         self.assertIn("portal 999", "\n".join(logs.output))
-        self.assertNotIn(webhooks_journal.STATE_KEY, state)
+        self.assertNotIn(webhooks_journal.BOOKMARK_KEY, state["bookmarks"])
         self.assertEqual(baseline_polled_streams(state), [])
         write_state.assert_called_once()
 
@@ -844,7 +873,7 @@ class TestDeleteUnusedSubscriptions(unittest.TestCase):
             state = webhooks_journal.sync(state, client, streams)
         self.assertEqual(sum("portal 999" in line for line in logs.output), 1)
         self.assertNotIn("delete_subscription", [item[0] for item in log])
-        self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.PORTAL_ID_KEY], 123)
+        self.assertEqual(journal_bookmark(state)[webhooks_journal.PORTAL_ID_KEY], 123)
 
     def client_and_state(self, log):
         client = FakeClient(log, synced=("0-1", "0-5"))
@@ -943,7 +972,7 @@ class TestRewindOnDrift(JournalSyncTestCase):
                               property_hs_lastmodifieddate="2026-11-10T00:00:00.000000Z",
                               hs_lastmodifieddate="2026-11-09T00:00:00.000000Z",
                               current_sync_start="2026-11-10T00:00:00.000000Z")
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-2": {"id": 102}}
+        journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-2": {"id": 102}}
         client = FakeClient([])
         client.subscription("0-2", properties=["name"])
         polled = []
@@ -980,7 +1009,7 @@ class TestRewindOnDrift(JournalSyncTestCase):
 
         self.assertEqual(polled, [])
         self.assertEqual(state["bookmarks"]["contacts"]["updatedAt"], "2026-11-10T00:00:00.000000Z")
-        verified_at = state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"]
+        verified_at = journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"]
         self.assertGreaterEqual(singer.utils.strptime_to_utc(verified_at), before)
 
     def test_pending_subscription_does_not_count_as_verified(self, _write_state):
@@ -989,13 +1018,13 @@ class TestRewindOnDrift(JournalSyncTestCase):
         client.reads_until_active = {101: 1}
         state = synced_state({"0-1": 101}, ["contacts"])
         self.sync_contacts(client, state)
-        self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"], VERIFIED_AT)
+        self.assertEqual(journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"], VERIFIED_AT)
 
     def test_written_subscription_records_when_it_was_written(self, _write_state):
         state = {}
         before = singer.utils.now().replace(microsecond=0)
         self.sync_contacts(FakeClient([]), state)
-        verified_at = state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"]
+        verified_at = journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY]["0-1"]["verified_at"]
         self.assertGreaterEqual(singer.utils.strptime_to_utc(verified_at), before)
 
 
@@ -1013,14 +1042,14 @@ class TestJournalValuesFromState(JournalSyncTestCase):
 
         self.assertIn("portal other than 123", str(raised.exception))
         self.assertNotIn("emit", [item[0] for item in log])
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o0"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o0"))
 
     def test_stored_subscription_id_the_server_would_not_issue_is_written_again(self, _write_state):
         for bad_id in ("1/../2", "sub-1", True, -1, None):
             with self.subTest(bad_id=bad_id):
                 log = []
                 state = journal_state(baseline_polled=["contacts"], subscriptions=None)
-                state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-1": {"id": bad_id}}
+                journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-1": {"id": bad_id}}
                 state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1")])
                 self.assertEqual(log[0], ("subscribe", "0-1"))
                 self.assertNotIn("read_subscription", [item[0] for item in log])
@@ -1035,22 +1064,22 @@ class TestJournalValuesFromState(JournalSyncTestCase):
                                                   [fake_stream(log, "contacts", "0-1")])
                 self.assertNotIn("entries_after", [item[0] for item in log])
                 self.assertEqual(log[1:], [("latest",), ("poll", "contacts")])
-                self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("latest"))
+                self.assertEqual(journal_bookmark(state)["offset"], off("latest"))
 
     def test_journal_state_that_is_not_an_object_starts_over(self, _write_state):
         log = []
         state = journal_state(baseline_polled=["contacts"])
-        state[webhooks_journal.STATE_KEY] = ["not", "an", "object"]
+        state["bookmarks"][webhooks_journal.BOOKMARK_KEY] = ["not", "an", "object"]
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
             state = webhooks_journal.sync(state, steady_client(log), [fake_stream(log, "contacts", "0-1")])
-        self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.PORTAL_ID_KEY], 123)
+        self.assertEqual(journal_bookmark(state)[webhooks_journal.PORTAL_ID_KEY], 123)
         self.assertIn(("latest",), log)
         self.assertIn(("poll", "contacts"), log)
 
     def test_stored_subscriptions_that_are_not_an_object_count_as_missing(self, _write_state):
         log = []
         state = journal_state(baseline_polled=["contacts"], subscriptions=None)
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = ["101"]
+        journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = ["101"]
         with self.assertLogs(webhooks_journal.LOGGER, level="WARNING"):
             state = webhooks_journal.sync(state, FakeClient(log), [fake_stream(log, "contacts", "0-1")])
         self.assertEqual(log[0], ("subscribe", "0-1"))
@@ -1059,7 +1088,7 @@ class TestJournalValuesFromState(JournalSyncTestCase):
     def test_stored_subscription_entry_that_is_not_an_object_counts_as_missing(self, _write_state):
         log = []
         state = journal_state(baseline_polled=["contacts"], subscriptions=None)
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-1": 101}
+        journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY] = {"0-1": 101}
         state = webhooks_journal.sync(state, FakeClient(log, synced=["0-1"]), [fake_stream(log, "contacts", "0-1")])
         self.assertEqual(log[0], ("subscribe", "0-1"))
         self.assertNotIn("read_subscription", [item[0] for item in log])
@@ -1167,7 +1196,7 @@ class TestAssociationSubscriptions(JournalSyncTestCase):
         log = []
         state = webhooks_journal.sync({}, self.recording(log), [ticket_stream(log, associated=())])
         self.assertNotIn("subscribe_associations", [item[0] for item in log])
-        self.assertNotIn(webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY, state[webhooks_journal.STATE_KEY])
+        self.assertNotIn(webhooks_journal.ASSOCIATION_SUBSCRIPTIONS_KEY, journal_bookmark(state))
 
     def test_steady_subscriptions_are_each_read_once_and_not_written(self, _write_state):
         log = []
@@ -1319,14 +1348,14 @@ class TestAssociationSubscriptions(JournalSyncTestCase):
             association_event("ASSOCIATION_ADDED", 3, "0-1", 1, "0-5", occurred_at="2026-11-01T09:59:00Z"),
             event("UPDATE", 5, "0-1", occurred_at="2026-11-01T10:03:00Z")]}}
         state["bookmarks"]["contacts"] = {webhooks_journal.BASELINE_POLLED_KEY: True}
-        state[webhooks_journal.STATE_KEY][webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY].update(stored({"0-1": 101}))
+        journal_bookmark(state)[webhooks_journal.OBJECT_SUBSCRIPTIONS_KEY].update(stored({"0-1": 101}))
 
         state = webhooks_journal.sync(state, client, [ticket_stream(log), fake_stream(log, "contacts", "0-1")])
 
         emits = {item[1]: (item[2], item[3]) for item in log if item[0] == "emit"}
         self.assertEqual(emits, {"tickets": (ObjectChanges(["1", "2"], ["4"]), utc(2026, 11, 1, 10, 5)),
                                  "contacts": (ObjectChanges(["5"], []), utc(2026, 11, 1, 10, 3))})
-        self.assertEqual(state[webhooks_journal.STATE_KEY]["offset"], off("o1"))
+        self.assertEqual(journal_bookmark(state)["offset"], off("o1"))
 
 
 MARGIN = webhooks_journal.SUBSCRIPTION_ACTIVATION_MARGIN_SECONDS
@@ -1388,7 +1417,7 @@ class TestJournalProgress(JournalSyncTestCase):
         state, error = self.sync(steady_client(log, pages=[[entry(off("o0"), "u")]]))
         self.assertIn("again", str(error))
         self.assertNotIn("emit", [item[0] for item in log])
-        self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.OFFSET_KEY], off("o0"))
+        self.assertEqual(journal_bookmark(state)[webhooks_journal.OFFSET_KEY], off("o0"))
 
     def test_page_ending_at_an_offset_read_earlier_this_run_stops_the_sync(self, _write_state):
         log = []
@@ -1396,7 +1425,7 @@ class TestJournalProgress(JournalSyncTestCase):
         state, error = self.sync(client)
         self.assertIn("again", str(error))
         self.assertEqual(len([item for item in log if item[0] == "entries_after"]), 3)
-        self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.OFFSET_KEY], off("b"))
+        self.assertEqual(journal_bookmark(state)[webhooks_journal.OFFSET_KEY], off("b"))
 
     def test_page_ending_at_an_offset_the_journal_does_not_issue_stops_the_sync(self, _write_state):
         for bad_offset in ("o1", None, ["o1"], {"offset": off("o1")}):
@@ -1404,7 +1433,7 @@ class TestJournalProgress(JournalSyncTestCase):
                 log = []
                 state, error = self.sync(steady_client(log, pages=[[entry(bad_offset, "u")]]))
                 self.assertIn("does not issue", str(error))
-                self.assertEqual(state[webhooks_journal.STATE_KEY][webhooks_journal.OFFSET_KEY], off("o0"))
+                self.assertEqual(journal_bookmark(state)[webhooks_journal.OFFSET_KEY], off("o0"))
 
 
 class JournalEvent(dict):
