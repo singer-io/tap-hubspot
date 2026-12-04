@@ -35,6 +35,9 @@ class DependencyException(Exception):
 class UriTooLongException(Exception):
     pass
 
+class HubspotForbiddenError(Exception):
+    pass
+
 class DataFields:
     offset = 'offset'
 
@@ -70,6 +73,24 @@ CONFIG = {
 
 CRM_API_VERSION = "2026-03"
 
+# Maps each parent stream to the endpoint key and minimal params for access probing.
+# Child streams are excluded since their access is governed by the parent.
+STREAM_ACCESS_ENDPOINTS = {
+    "subscription_changes": {"endpoint": "subscription_changes", "params": {"startTimestamp": 0, "endTimestamp": 1, "limit": 1}},
+    "email_events":         {"endpoint": "email_events", "params": {"startTimestamp": 0, "endTimestamp": 1, "limit": 1}},
+    "contacts":             {"endpoint": "contacts", "params": {"limit": 1}},
+    "deals":                {"endpoint": "deals_all", "params": {"limit": 1}},
+    "companies":            {"endpoint": "companies_all", "params": {"limit": 1}},
+    "tickets":              {"endpoint": "tickets", "params": {"limit": 1}},
+    "owners":               {"endpoint": "owners", "params": {"limit": 1}},
+    "forms":                {"endpoint": "forms"},
+    "workflows":            {"endpoint": "workflows"},
+    "contact_lists":        {"endpoint": "contact_lists", "method": "POST", "body": {"count": 1}},
+    "engagements":          {"endpoint": "engagements_modified_after", "params": {"limit": 1}},
+    "campaigns":            {"endpoint": "campaigns_all", "params": {"limit": 1}},
+    "deal_pipelines":       {"endpoint": "deal_pipelines"},
+}
+
 ENDPOINTS = {
     "contacts_properties":  f"/crm/properties/{CRM_API_VERSION}/contacts",
     "contacts":             f"/crm/objects/{CRM_API_VERSION}/contacts",
@@ -88,12 +109,12 @@ ENDPOINTS = {
     "deals_v3_batch_read":  f"/crm/objects/{CRM_API_VERSION}/deals/batch/read",
     "deals_v3_properties":  f"/crm/properties/{CRM_API_VERSION}/deals",
 
-    "deal_pipelines":       "/deals/v1/pipelines",
+    "deal_pipelines":       "/crm/pipelines/2026-09/deals",
 
     "campaigns_all":        "/email/public/v1/campaigns/by-id",
     "campaigns_detail":     "/email/public/v1/campaigns/{campaign_id}",
 
-    "engagements_all":        "/engagements/v1/engagements/paged",
+    "engagements_modified_after": "/engagements/v1/engagements/modified/after",
 
     "subscription_changes": "/email/public/v1/subscriptions/timeline",
     "email_events":         "/email/public/v1/events",
@@ -143,6 +164,20 @@ def write_current_sync_start(state, tap_stream_id, start):
     if start is not None:
         value = utils.strftime(start)
     return singer.write_bookmark(state, tap_stream_id, "current_sync_start", value)
+
+def get_engagements_cursor(state, start):
+    # Continue from the opaque cursor written after a successful modified/after sync.
+    cursor = singer.get_bookmark(state, 'engagements', 'cursor')
+    if cursor:
+        return cursor
+
+    # Support older state that stored the modified/after cursor as the after bookmark.
+    previous_after = singer.get_bookmark(state, 'engagements', 'after')
+    if previous_after:
+        return previous_after
+
+    # Migrate timestamp-based state by seeding modified/after with epoch millis.
+    return int(utils.strptime_to_utc(start).timestamp() * 1000)
 
 def clean_state(state):
     """ Clear deprecated keys out of state. """
@@ -276,7 +311,7 @@ def acquire_access_token_from_refresh_token():
     }
 
 
-    resp = requests.post(BASE_URL + "/oauth/v1/token", data=payload, timeout=get_request_timeout())
+    resp = requests.post(BASE_URL + "/oauth/2026-03/token", data=payload, timeout=get_request_timeout())
     if resp.status_code == 403:
         raise InvalidAuthException(resp.content)
 
@@ -298,6 +333,42 @@ def on_giveup(details):
 
     raise Exception("Giving up on request after {} tries with url {} and params {}" \
                     .format(details['tries'], url, params))
+
+def sanitize_error_message(error_message):
+    """Redact credentials from error messages before logging."""
+    message = str(error_message)
+    credentials = [CONFIG.get('access_token'), CONFIG.get('api_key'), CONFIG.get('hapikey')]
+    for credential in credentials:
+        if credential:
+            message = message.replace(credential, 10 * '*')
+
+    message = re.sub(r'Bearer\s+[A-Za-z0-9\-\._~\+/]+=*', 'Bearer **********', message, flags=re.IGNORECASE)
+    return message
+
+def format_forbidden_reason(error):
+    """Extract a concise, sanitized 403 reason for discovery warnings."""
+    if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
+        status_code = error.response.status_code
+        reason = error.response.reason or "Forbidden"
+        response_text = (error.response.text or "").strip()
+        if response_text:
+            return sanitize_error_message(f"HTTP {status_code} {reason}: {response_text}")
+        return f"HTTP {status_code} {reason}"
+
+    raw_error = error.args[0] if getattr(error, 'args', None) else error
+    if isinstance(raw_error, bytes):
+        raw_error = raw_error.decode('utf-8', errors='replace')
+
+    try:
+        parsed_error = json.loads(raw_error)
+        if isinstance(parsed_error, dict):
+            reason = parsed_error.get('message') or parsed_error.get('error') or parsed_error.get('status')
+            if reason:
+                return sanitize_error_message(reason)
+    except (TypeError, json.JSONDecodeError):
+        pass
+
+    return sanitize_error_message(raw_error or "HTTP 403 Forbidden")
 
 def get_params_and_headers(params):
     """
@@ -342,6 +413,11 @@ def request(url, params=None):
     with metrics.http_request_timer(url) as timer:
         resp = SESSION.send(req, timeout=get_request_timeout())
         timer.tags[metrics.Tag.http_status_code] = resp.status_code
+        if resp.status_code == 401:
+            reason = sanitize_error_message(resp.text or resp.content)
+            raise InvalidAuthException(
+                f"HTTP 401 Unauthorized. Verify the configured credentials or OAuth token. {reason}"
+            )
         if resp.status_code == 403:
             raise SourceUnavailableException(resp.content)
         elif resp.status_code == 414:
@@ -349,6 +425,109 @@ def request(url, params=None):
         resp.raise_for_status()
 
     return resp
+
+def check_stream_access(stream_name, return_reason=False):
+    """
+    Probe the HubSpot API endpoint for the given stream with a minimal request
+    to verify that the credentials have read access.
+
+    Returns True if accessible, False if a 403 Forbidden error is raised.
+    Child streams always return True (access is governed by their parent).
+    If return_reason is True, returns a tuple: (is_accessible, forbidden_reason).
+    """
+    access_config = STREAM_ACCESS_ENDPOINTS.get(stream_name)
+    if access_config is None:
+        is_accessible, reason = True, None
+        return (is_accessible, reason) if return_reason else is_accessible
+
+    endpoint = access_config["endpoint"]
+    url = get_url(endpoint)
+    method = access_config.get("method", "GET")
+    params = access_config.get("params")
+
+    is_accessible, reason = True, None
+    try:
+        if method == "POST":
+            body = access_config.get("body", {})
+            post_search_endpoint(url, body, params=params, forbidden_as_unavailable=True)
+        else:
+            request(url, params=params)
+    except SourceUnavailableException as exc:
+        is_accessible, reason = False, format_forbidden_reason(exc)
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 403:
+            is_accessible, reason = False, format_forbidden_reason(exc)
+        else:
+            raise
+
+    return (is_accessible, reason) if return_reason else is_accessible
+
+def _get_accessible_streams(streams):
+    """
+    Filter the list of streams to only those the credentials can read.
+    Child streams are included if their parent is accessible.
+    Raises HubspotForbiddenError if no parent streams are accessible.
+    """
+    accessible_streams = []
+    inaccessible_streams = []
+
+    for stream in streams:
+        # Child streams inherit access from their parent
+        if stream.parent_tap_stream_id:
+            accessible_streams.append(stream)
+            continue
+
+        access_check = check_stream_access(stream.tap_stream_id, return_reason=True)
+        if isinstance(access_check, tuple):
+            has_access, forbidden_reason = access_check
+        else:
+            has_access = access_check
+            forbidden_reason = None
+
+        if has_access:
+            accessible_streams.append(stream)
+        else:
+            reason_suffix = f" Reason: {forbidden_reason}" if forbidden_reason else ""
+            LOGGER.warning(
+                "Stream '%s' is not accessible with the provided credentials (403 Forbidden). "
+                "Excluding from catalog.%s",
+                stream.tap_stream_id,
+                reason_suffix,
+            )
+            inaccessible_streams.append(stream)
+
+    # Prune child streams whose parent was excluded
+    excluded_parent_ids = {s.tap_stream_id for s in inaccessible_streams}
+    streams_with_accessible_parents = []
+    for stream in accessible_streams:
+        if stream.parent_tap_stream_id and stream.parent_tap_stream_id in excluded_parent_ids:
+            LOGGER.warning(
+                "Stream '%s' excluded from catalog because its parent stream '%s' is not accessible.",
+                stream.tap_stream_id,
+                stream.parent_tap_stream_id,
+            )
+            inaccessible_streams.append(stream)
+        else:
+            streams_with_accessible_parents.append(stream)
+    accessible_streams = streams_with_accessible_parents
+
+    # If ALL parent streams are inaccessible, raise error
+    parent_streams = [s for s in streams if not s.parent_tap_stream_id]
+    inaccessible_parent_streams = [s for s in inaccessible_streams if not s.parent_tap_stream_id]
+    if inaccessible_parent_streams and len(inaccessible_parent_streams) == len(parent_streams):
+        raise HubspotForbiddenError(
+            "403 Forbidden: No read access to supported streams. Data collection cannot start."
+        )
+
+    if inaccessible_streams:
+        LOGGER.warning(
+            "Excluding inaccessible streams: %s",
+            ", ".join(s.tap_stream_id for s in inaccessible_streams),
+        )
+
+    return accessible_streams
+
+
 # {"bookmarks" : {"contacts" : { "lastmodifieddate" : "2001-01-01"
 #                                "offset" : {"vidOffset": 1234
 #                                           "timeOffset": "3434434 }}
@@ -378,7 +557,7 @@ def lift_properties_and_versions(record):
                       jitter=None,
                       on_giveup=on_giveup,
                       interval=10)
-def post_search_endpoint(url, data, params=None):
+def post_search_endpoint(url, data, params=None, forbidden_as_unavailable=False):
 
     params, headers = get_params_and_headers(params)
     headers['content-type'] = "application/json"
@@ -391,6 +570,16 @@ def post_search_endpoint(url, data, params=None):
             timeout=get_request_timeout(),
             headers=headers
         )
+
+        if resp.status_code == 401:
+            reason = sanitize_error_message(resp.text or resp.content)
+            raise InvalidAuthException(
+                f"HTTP 401 Unauthorized. Verify the configured credentials or OAuth token. {reason}"
+            )
+        # Only the discovery probe opts in: do_sync logs SourceUnavailableException
+        # and exits 0, which would hide a forbidden POST during sync.
+        if resp.status_code == 403 and forbidden_as_unavailable:
+            raise SourceUnavailableException(resp.content)
 
         resp.raise_for_status()
 
@@ -735,6 +924,12 @@ def get_v3_records(url, params, path, more_key):
 def sync_v3_stream(STATE, ctx, stream_id, params, primary_key="id", bookmark_key="updatedAt"):
     """
     Function to sync streams that are using v3 endpoints
+
+    `params` may be a single dict of query params, or a list of dicts. A list is
+    used to issue multiple requests against the same endpoint (e.g. one with
+    archived=False and one with archived=True) and merge the results into a
+    single sync/bookmark pass, since HubSpot's v3 CRM APIs only return
+    active (non-archived) records by default.
     """
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
@@ -749,22 +944,27 @@ def sync_v3_stream(STATE, ctx, stream_id, params, primary_key="id", bookmark_key
                         [bookmark_key], catalog.get('stream_alias'))
 
     url = get_url(stream_id)
+    param_variants = params if isinstance(params, list) else [params]
 
     with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as transformer:
         # To handle records updated between start of the table sync and the end,
         # store the current sync start in the state and not move the bookmark past this value.
         sync_start_time = utils.now()
         with metrics.record_counter(stream_id) as counter:
-            for row in get_v3_records(url, params, 'results', "paging"):
-                modified_time = utils.strptime_to_utc(row[bookmark_key])
+            raw_count = 0
+            for variant_params in param_variants:
+                for row in get_v3_records(url, variant_params, 'results', "paging"):
+                    raw_count += 1
+                    modified_time = utils.strptime_to_utc(row[bookmark_key])
 
-                if modified_time and modified_time >= bookmark_value:
-                    record = transformer.transform(lift_properties_and_versions(row), schema, mdata)
-                    singer.write_record(stream_id, record, catalog.get(
-                        'stream_alias'), time_extracted=utils.now())
-                    if modified_time >= max_bk_value:
-                        max_bk_value = modified_time
-                    counter.increment()
+                    if modified_time and modified_time >= bookmark_value:
+                        record = transformer.transform(lift_properties_and_versions(row), schema, mdata)
+                        singer.write_record(stream_id, record, catalog.get(
+                            'stream_alias'), time_extracted=utils.now())
+                        if modified_time >= max_bk_value:
+                            max_bk_value = modified_time
+                        counter.increment()
+            LOGGER.info("Fetched %d raw %s records, emitted %d after incremental filter", raw_count, stream_id, counter.value)
 
     # Don't bookmark past the start of this sync to account for updated records during the sync.
     new_bookmark = min(max_bk_value, sync_start_time)
@@ -775,15 +975,22 @@ def sync_v3_stream(STATE, ctx, stream_id, params, primary_key="id", bookmark_key
 def sync_tickets(STATE, ctx):
     """
     Function to sync `tickets` stream records
+
+    HubSpot's CRM v4 objects endpoint only returns active records unless
+    archived=true is requested, so deleted tickets would otherwise be
+    silently omitted instead of replicated with archived=true.
     """
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     stream_id = "tickets"
-    params = {'limit': 100,
-              'associations': 'contact,company,deals',
-              'properties': get_selected_property_fields(catalog, mdata),
-              'archived': False
-              }
+    base_params = {'limit': 100,
+                    'associations': 'contact,company,deals',
+                    'properties': get_selected_property_fields(catalog, mdata),
+                    }
+    params = [
+        {**base_params, 'archived': False},
+        {**base_params, 'archived': True},
+    ]
     return sync_v3_stream(STATE, ctx, stream_id, params)
 
 # NB> no suitable bookmark is available: https://developers.hubspot.com/docs/methods/email/get_campaigns_by_id
@@ -936,7 +1143,7 @@ def sync_contact_lists(STATE, ctx):
     url = get_url("contact_lists")
     has_synced_data = False
 
-    # HubSpot's /crm/v3/lists/search endpoint enforces a hard 10,000 record offset ceiling.
+    # HubSpot's /crm/lists/2026-03/search endpoint enforces a hard 10,000 record offset ceiling.
     # To maximize coverage:
     #   - Historic sync (no bookmark): Fetch in BOTH ascending and descending order of HS_UPDATED_AT.
     #     This gives up to ~20K unique records. After the ascending pass, `start` is updated to
@@ -1109,9 +1316,15 @@ def sync_workflows(STATE, ctx):
 def sync_owners(STATE, ctx):
     """
     Function to sync `owners` stream records
+
+    HubSpot's v3 owners endpoint only returns active owners by default;
+    deactivated/archived owners require a separate archived=true request.
     """
     stream_id = "owners"
-    params = {'limit': 500}
+    params = [
+        {'limit': 500, 'archived': False},
+        {'limit': 500, 'archived': True},
+    ]
     return sync_v3_stream(STATE, ctx, stream_id, params)
 
 def sync_engagements(STATE, ctx):
@@ -1122,44 +1335,56 @@ def sync_engagements(STATE, ctx):
     singer.write_schema("engagements", schema, ["engagement_id"], [bookmark_key], catalog.get('stream_alias'))
     start = get_start(STATE, "engagements", bookmark_key)
 
-    # Because this stream doesn't query by `lastUpdated`, it cycles
-    # through the data set every time. The issue with this is that there
-    # is a race condition by which records may be updated between the
-    # start of this table's sync and the end, causing some updates to not
-    # be captured, in order to combat this, we must store the current
-    # sync's start in the state and not move the bookmark past this value.
-    current_sync_start = get_current_sync_start(STATE, "engagements") or utils.now()
-    STATE = write_current_sync_start(STATE, "engagements", current_sync_start)
-    singer.write_state(STATE)
-
-    max_bk_value = start
     LOGGER.info("sync_engagements from %s", start)
 
-    STATE = singer.write_bookmark(STATE, 'engagements', bookmark_key, start)
-    singer.write_state(STATE)
+    url = get_url("engagements_modified_after")
 
-    url = get_url("engagements_all")
-    params = {'limit': int(CONFIG.get('engagements_page_size') or 190)}
+    inflight = singer.get_offset(STATE, 'engagements')
+    if inflight and inflight.get('after'):
+        cursor = inflight['after']
+    else:
+        cursor = get_engagements_cursor(STATE, start)
+
+    params = {
+        'limit': int(CONFIG.get('engagements_page_size') or 190),
+        'after': cursor,
+    }
     top_level_key = "results"
-    engagements = gen_request(STATE, 'engagements', url, params, top_level_key, "hasMore", ["offset"], ["offset"])
 
     time_extracted = utils.now()
 
     with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
-        for engagement in engagements:
-            record = bumble_bee.transform(lift_properties_and_versions(engagement), schema, mdata)
-            if record['engagement'][bookmark_key] >= start:
-                # hoist PK and bookmark field to top-level record
-                record['engagement_id'] = record['engagement']['id']
-                record[bookmark_key] = record['engagement'][bookmark_key]
-                singer.write_record("engagements", record, catalog.get('stream_alias'), time_extracted=time_extracted)
-                if record['engagement'][bookmark_key] >= max_bk_value:
-                    max_bk_value = record['engagement'][bookmark_key]
+        with metrics.record_counter('engagements') as counter:
+            while True:
+                data = request(url, dict(params)).json()
 
-    # Don't bookmark past the start of this sync to account for updated records during the sync.
-    new_bookmark = min(utils.strptime_to_utc(max_bk_value), current_sync_start)
-    STATE = singer.write_bookmark(STATE, 'engagements', bookmark_key, utils.strftime(new_bookmark))
-    STATE = write_current_sync_start(STATE, 'engagements', None)
+                if data.get(top_level_key) is None:
+                    raise RuntimeError("Unexpected API response: {} not in {}".format(top_level_key, data.keys()))
+
+                cursor = data.get('after', cursor)
+
+                for engagement in data[top_level_key]:
+                    record = bumble_bee.transform(lift_properties_and_versions(engagement), schema, mdata)
+                    if start is None or record['engagement'][bookmark_key] >= start:
+                        record['engagement_id'] = record['engagement']['id']
+                        record[bookmark_key] = record['engagement'][bookmark_key]
+                        singer.write_record("engagements", record, catalog.get('stream_alias'), time_extracted=time_extracted)
+                        counter.increment()
+
+                if not data.get('hasMore', False):
+                    break
+
+                params['after'] = cursor
+                STATE = singer.set_offset(STATE, 'engagements', 'after', cursor)
+                singer.write_state(STATE)
+
+            LOGGER.info('Fetched %d engagements records', counter.value)
+
+    STATE = singer.clear_offset(STATE, 'engagements')
+    STATE = singer.write_bookmark(STATE, 'engagements', 'cursor', cursor)
+    STATE = singer.clear_bookmark(STATE, 'engagements', bookmark_key)
+    STATE = singer.clear_bookmark(STATE, 'engagements', 'after')
+    STATE = singer.clear_bookmark(STATE, 'engagements', 'current_sync_start')
     singer.write_state(STATE)
     return STATE
 
@@ -1167,13 +1392,35 @@ def sync_deal_pipelines(STATE, ctx):
     catalog = ctx.get_catalog_from_id(singer.get_currently_syncing(STATE))
     mdata = metadata.to_map(catalog.get('metadata'))
     schema = load_schema('deal_pipelines')
-    singer.write_schema('deal_pipelines', schema, ['pipelineId'], catalog.get('stream_alias'))
+    bookmark_key = 'updatedAt'
+    singer.write_schema('deal_pipelines', schema, ['id'], [bookmark_key], catalog.get('stream_alias'))
     LOGGER.info('sync_deal_pipelines')
+    start = get_start(STATE, 'deal_pipelines', bookmark_key)
+    start_dt = utils.strptime_to_utc(start)
+    max_bk_value = start_dt
+
+    STATE = singer.write_bookmark(STATE, 'deal_pipelines', bookmark_key, start)
+    singer.write_state(STATE)
+
+    LOGGER.info("sync_deal_pipelines from %s", start)
+
+    # To handle records updated between start of the table sync and the end,
+    # store the current sync start in the state and not move the bookmark past this value.
+    sync_start_time = utils.now()
     data = request(get_url('deal_pipelines')).json()
+    time_extracted = utils.now()
+
     with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
-        for row in data:
+        for row in data['results']:
             record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
-            singer.write_record("deal_pipelines", record, catalog.get('stream_alias'), time_extracted=utils.now())
+            modified_time = utils.strptime_to_utc(row[bookmark_key])
+            if modified_time >= start_dt:
+                singer.write_record("deal_pipelines", record, catalog.get('stream_alias'), time_extracted=time_extracted)
+            if modified_time >= max_bk_value:
+                max_bk_value = modified_time
+    # Don't bookmark past the start of this sync to account for updated records during the sync.
+    new_bookmark = min(max_bk_value, sync_start_time)
+    STATE = singer.write_bookmark(STATE, 'deal_pipelines', bookmark_key, utils.strftime(new_bookmark))
     singer.write_state(STATE)
     return STATE
 
@@ -1287,10 +1534,10 @@ STREAMS = [
     Stream('contact_lists', sync_contact_lists, ["listId"], 'updatedAt', 'INCREMENTAL'),
     Stream('list_memberships', sync_list_memberships, ["recordId", "listId"], 'membershipTimestamp', 'INCREMENTAL', 'contact_lists'),
     Stream('engagements', sync_engagements, ["engagement_id"], 'lastUpdated', 'INCREMENTAL'),
+    Stream('deal_pipelines', sync_deal_pipelines, ['id'], 'updatedAt', 'INCREMENTAL'),
 
     # Do these last as they are full table
     Stream('campaigns', sync_campaigns, ["id"], None, 'FULL_TABLE'),
-    Stream('deal_pipelines', sync_deal_pipelines, ['pipelineId'], None, 'FULL_TABLE'),
     Stream('contacts_by_company', _sync_contacts_by_company_batch_read, ['company-id', 'contact-id'], None, 'FULL_TABLE', 'companies')
 ]
 
@@ -1396,7 +1643,6 @@ def do_sync(STATE, catalog):
         deselect_unselected_fields(catalog)
 
     custom_objects = generate_custom_streams(mode="SYNC", catalog=catalog)
-    # Clear out keys that are no longer used
     clean_state(STATE)
 
     ctx = Context(catalog)
@@ -1490,7 +1736,11 @@ def load_discovered_schema(stream):
 
 def discover_schemas():
     result = {'streams': []}
-    for stream in STREAMS:
+
+    # Filter streams based on access checks before loading schemas
+    accessible_streams = _get_accessible_streams(STREAMS)
+
+    for stream in accessible_streams:
         LOGGER.info('Loading schema for %s', stream.tap_stream_id)
         try:
             schema, mdata = load_discovered_schema(stream)
@@ -1550,6 +1800,8 @@ def main_impl():
 
     if args.discover:
         do_discover()
+    elif args.catalog:
+        do_sync(STATE, args.catalog.to_dict())
     elif args.properties:
         do_sync(STATE, args.properties)
     else:

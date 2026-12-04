@@ -1,11 +1,38 @@
 # Changelog
 
+## 5.0.1
+  * Migrated the v3/v4 CRM endpoints (contacts, contact_lists, list_memberships, owners, tickets, deals batch read and properties, contacts_by_company associations, custom objects and their schemas) to HubSpot's date-versioned `2026-03` APIs. The `workflows` endpoint stays on `/automation/v3` as HubSpot has not published a date-versioned equivalent. [#305](https://github.com/singer-io/tap-hubspot/pull/305)
+  * `contacts_by_company` now reads the contact id from `toObjectId` in the date-versioned associations response.
+
+## 5.0.0
+  * Migrated the deal_pipelines stream to the new HubSpot CRM Pipelines API to replace the deprecated v1 endpoint ahead of its sunset. [#312](https://github.com/singer-io/tap-hubspot/pull/312)
+  * Updated the response schema to align with the new API structure.
+
+## 4.7.2
+  * Added a deprecation warning for the legacy endpoint used by `deal_pipelines` in discovery and sync. [SAC-32684] [#313](https://github.com/singer-io/tap-hubspot/pull/313)
+
+## 4.7.1
+  * Exclude `contact_lists` and `list_memberships` from discovery when the `contact_lists` access probe gets HTTP 403, without retrying, instead of failing discovery for every stream. A POST 403 during sync still fails the sync [SAC-32532] [#311](https://github.com/singer-io/tap-hubspot/pull/311)
+
+## 4.7.0
+  * Include archived (deactivated) owners and archived (deleted) tickets in sync by querying HubSpot's `archived=true` records in addition to active ones [SUPPORT-12339] [#309](https://github.com/singer-io/tap-hubspot/pull/309)
+  * Fix `--catalog` CLI flag being silently ignored (main_impl only checked the deprecated `--properties` flag, causing syncs run with `--catalog` to do nothing) [#309](https://github.com/singer-io/tap-hubspot/pull/309)
+
+## 4.6.0
+  * Exclude 403-forbidden streams from discovery instead of failing [#302](https://github.com/singer-io/tap-hubspot/pull/302)
+  * Raise HubspotForbiddenError when no streams are accessible
+
+## 4.5.0
+  * Migrate engagements sync from `/paged` to `/engagements/v1/engagements/modified/after` with opaque cursor-based pagination for incremental, crash-safe resume.
+
+## 4.4.0
+  * Upgrade OAuth v1 API to the latest date-based versioned API  [#306](https://github.com/singer-io/tap-hubspot/pull/306)
+
 ## 4.3.2
   * Sync contact_lists in sorted order. [#304](https://github.com/singer-io/tap-hubspot/pull/304)
 
-# 4.3.1
+## 4.3.1
   * Bump requests to 2.33.0 for security updates [#303](https://github.com/singer-io/tap-hubspot/pull/303)
-
 
 ## 4.3.0
   * Always write bookmarks for form_submissions and list_memberships streams, even when there are no records. [#292](https://github.com/singer-io/tap-hubspot/pull/292)

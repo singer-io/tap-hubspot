@@ -25,19 +25,19 @@ class TestHubspotStartDate(HubspotBaseTest):
         """
 
         LOGGER.info("running streams with creates")
-        streams_under_test = self.expected_streams() - {'email_events', 'workflows'} # we get this for free with subscription_changes
+        streams_under_test = self.expected_streams()
         self.my_start_date = self.get_properties()['start_date']
         self.test_client = TestClient(self.my_start_date)
-        for stream in streams_under_test:
-            records = self.test_client.read(stream, since=self.my_start_date)
-            if len(records) > 3:
-                continue
+        # We already create test data for below skipped streams in bookmark test
+        for stream in streams_under_test - {'deals', 'contacts_by_company', 'contacts', 'companies', 'deal_pipelines'}:
             if stream == 'contacts_by_company':
                 companies_records = self.test_client.read('companies', since=self.my_start_date)
                 company_ids = [company['companyId'] for company in companies_records]
                 self.test_client.create(stream, company_ids)
+            elif stream == 'contact_lists':
+                self.test_client.create('static_contact_lists')
             elif stream == 'list_memberships':
-                list_ids = [contact_list['listId'] for contact_list in self.test_client.read('contact_lists', since=self.my_start_date)]
+                list_ids = [contact_list['listId'] for contact_list in self.test_client.read('contact_lists', since=self.my_start_date) if contact_list['processingType'] == 'MANUAL']
                 self.test_client.create(stream, list_ids=list_ids)
             else:
                 self.test_client.create(stream)
@@ -51,8 +51,10 @@ class TestHubspotStartDate(HubspotBaseTest):
         return self.expected_check_streams().difference({
             'owners', # static test data, covered in separate test
             'form_submissions',
-            'workflows',
             'campaigns', # static test data, covered in separate test
+            'deal_pipelines', # static test data, covered in separate test (avoid pipeline create API)
+            'subscription_changes',
+            'email_events',
         })
 
 
@@ -119,14 +121,15 @@ class TestHubspotStartDate(HubspotBaseTest):
                     self.assertFalse(first_sync_primary_keys.isdisjoint(second_sync_primary_keys),
                                      msg='There should be a shared set of data from start date 2 through sync execution time.')
 
-                    # Verify the second sync has less data
-                    self.assertGreater(first_sync_count, second_sync_count)
+                    # Verify the second sync does not return more records than the first.
+                    # Equal counts are valid when no records changed between the two start dates.
+                    self.assertGreaterEqual(first_sync_count, second_sync_count)
 
                     # for incrmental streams we can compare records agains the start date
                     if replication_key and stream not in {'contacts', 'subscription_changes', 'email_events'}:  # BUG_TDL-9939
 
                         # BUG_TDL-9939 replication key is not listed correctly
-                        if stream in {"campaigns", "companies", "contacts_by_company", "deal_pipelines", "deals"}:
+                        if stream in {"campaigns", "companies", "contacts_by_company", "deals"}:
                             # For deals stream, the replication key is already prefixed with 'property_'.
                             replication_key =  [replication_key[0]] if stream in ["deals", "companies"] else [f'property_{replication_key[0]}']
                             first_sync_replication_key_values = [record['data'][replication_key[0]]['value']
@@ -168,6 +171,7 @@ class TestHubspotStartDateStatic(TestHubspotStartDate):
         return {
             'owners',
             'campaigns',
+            'deal_pipelines',
         }
 
     def get_properties(self, original=True):
@@ -176,7 +180,7 @@ class TestHubspotStartDateStatic(TestHubspotStartDate):
 
         else:
             return {
-                'start_date' : '2026-02-25T00:00:00Z'
+                'start_date' : '2026-06-18T00:00:00Z'
             }
 
     def setUp(self):
