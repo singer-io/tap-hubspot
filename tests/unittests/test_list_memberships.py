@@ -1,5 +1,5 @@
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -66,3 +66,56 @@ def test_unsupported_object_type_on_later_page_fails_the_sync():
 
     assert "after=next-page" in send.call_args.args[0].url
     write_state.assert_not_called()
+
+
+def test_contact_list_sync_continues_to_the_next_list():
+    state = {
+        "currently_syncing": "contact_lists",
+        "bookmarks": {"contact_lists": {"updatedAt": START}},
+    }
+    timestamp = "2025-02-01T00:00:00Z"
+    context = Mock(selected_stream_ids={"contact_lists", "list_memberships"})
+    context.get_catalog_from_id.return_value = {"metadata": []}
+    list_search = Mock()
+    list_search.json.return_value = {
+        "lists": [
+            {"listId": "42", "updatedAt": timestamp},
+            {"listId": "43", "updatedAt": timestamp},
+        ],
+        "hasMore": False,
+        "offset": 2,
+    }
+
+    def send_memberships(request, **_kwargs):
+        response = requests.Response()
+        if "/42/memberships" in request.url:
+            response.status_code = 400
+            payload = {"subCategory": UNSUPPORTED_OBJECT_TYPE}
+        else:
+            assert "/43/memberships" in request.url
+            response.status_code = 200
+            payload = {"results": [{"recordId": "100", "membershipTimestamp": timestamp}]}
+        response._content = json.dumps(payload).encode()
+        return response
+
+    with (
+        patch.dict(tap_hubspot.CONFIG, {"api_key": "test-key", "start_date": START}),
+        patch.object(tap_hubspot, "post_search_endpoint", return_value=list_search),
+        patch.object(tap_hubspot.SESSION, "send", side_effect=send_memberships) as send,
+        patch.object(tap_hubspot.singer, "write_record") as write_record,
+        patch.object(tap_hubspot.singer, "write_schema"),
+        patch.object(tap_hubspot.singer, "write_state"),
+        patch("backoff._sync.time.sleep"),
+    ):
+        result = tap_hubspot.sync_contact_lists(state, context)
+
+    assert send.call_count == 2
+    membership, = [
+        call.args[1] for call in write_record.call_args_list
+        if call.args[0] == "list_memberships"
+    ]
+    assert membership["recordId"] == "100"
+    assert membership["listId"] == "43"
+    assert tap_hubspot.utils.strptime_to_utc(
+        tap_hubspot.singer.get_bookmark(result, "list_memberships", "membershipTimestamp")
+    ) == tap_hubspot.utils.strptime_to_utc(timestamp)
