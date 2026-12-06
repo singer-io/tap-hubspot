@@ -35,6 +35,9 @@ class DependencyException(Exception):
 class UriTooLongException(Exception):
     pass
 
+class UnsupportedListObjectType(Exception):
+    pass
+
 class HubspotForbiddenError(Exception):
     pass
 
@@ -420,6 +423,18 @@ def request(url, params=None):
             raise SourceUnavailableException(resp.content)
         elif resp.status_code == 414:
             raise UriTooLongException(resp.content)
+        if (resp.status_code == 400
+                and url.startswith(f"{BASE_URL}/crm/v3/lists/")
+                and url.endswith("/memberships")):
+            try:
+                error = resp.json()
+            except ValueError:
+                error = None
+            if (isinstance(error, dict)
+                    and error.get("subCategory") == "ListError.INVALID_OBJECT_TYPE_FOR_LIST"):
+                raise UnsupportedListObjectType(sanitize_error_message(
+                    error.get("message") or error["subCategory"]
+                ))
         resp.raise_for_status()
 
     return resp
@@ -1094,18 +1109,24 @@ def sync_list_memberships(list_id, STATE, schema, catalog, bookmark_key, start, 
     url = get_url("list_memberships", list_id=list_id)
     time_extracted = utils.now()
 
-    with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
-        # To handle records updated between start of the table sync and the end,
-        # store the current sync start in the state and not move the bookmark past this value.
-        sync_start_time = utils.now()
-        for row in get_v3_records(url, params, "results", "paging"):
-            record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
-            record['listId'] = list_id
+    try:
+        with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
+            # To handle records updated between start of the table sync and the end,
+            # store the current sync start in the state and not move the bookmark past this value.
+            sync_start_time = utils.now()
+            for row in get_v3_records(url, params, "results", "paging"):
+                record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
+                record['listId'] = list_id
 
-            if record[bookmark_key] >= start:
-                singer.write_record("list_memberships", record, catalog.get('stream_alias'), time_extracted=time_extracted)
-            if record[bookmark_key] >= max_bk_value:
-                max_bk_value = record[bookmark_key]
+                if record[bookmark_key] >= start:
+                    singer.write_record("list_memberships", record, catalog.get('stream_alias'), time_extracted=time_extracted)
+                if record[bookmark_key] >= max_bk_value:
+                    max_bk_value = record[bookmark_key]
+    except UnsupportedListObjectType as exc:
+        if 'after' in params:
+            raise
+        LOGGER.warning("Skipping memberships for list %s: %s", list_id, exc)
+        return STATE, max_bk_value
 
     # Don't bookmark past the start of this sync to account for updated records during the sync.
     new_bookmark = min(utils.strptime_to_utc(max_bk_value), sync_start_time) if max_bk_value else sync_start_time
