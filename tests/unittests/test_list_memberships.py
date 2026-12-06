@@ -39,3 +39,30 @@ def test_invalid_membership_response(subcategory):
                 tap_hubspot.sync_list_memberships(*args)
 
     write_state.assert_not_called()
+
+
+def test_unsupported_object_type_on_later_page_fails_the_sync():
+    state = {"bookmarks": {"list_memberships": {"membershipTimestamp": START}}}
+    first_page = requests.Response()
+    first_page.status_code = 200
+    first_page._content = json.dumps({
+        "results": [],
+        "paging": {"next": {"after": "next-page"}},
+    }).encode()
+    second_page = requests.Response()
+    second_page.status_code = 400
+    second_page._content = json.dumps({"subCategory": UNSUPPORTED_OBJECT_TYPE}).encode()
+
+    with (
+        patch.dict(tap_hubspot.CONFIG, {"api_key": "test-key"}),
+        patch.object(tap_hubspot.SESSION, "send", side_effect=[first_page, second_page]) as send,
+        patch.object(tap_hubspot.singer, "write_state") as write_state,
+    ):
+        with pytest.raises(tap_hubspot.UnsupportedListObjectType, match=UNSUPPORTED_OBJECT_TYPE):
+            tap_hubspot.sync_list_memberships(
+                "42", state, tap_hubspot.load_schema("list_memberships"),
+                {"metadata": []}, "membershipTimestamp", START, START,
+            )
+
+    assert "after=next-page" in send.call_args.args[0].url
+    write_state.assert_not_called()
