@@ -689,6 +689,71 @@ def use_recent_companies_endpoint(response):
 
 default_contacts_by_company_params = {'count' : 100}
 
+def _get_contacts_by_company_rows(url, inputs):
+    """
+    Request one round of the associations batch read and return its result rows.
+    HubSpot can answer 207 (partial success), which `raise_for_status` does not
+    treat as an error, so a response carrying errors must fail the sync instead of
+    silently dropping those companies' associations.
+    """
+    response = post_search_endpoint(url, {'inputs': inputs}).json()
+
+    errors = response.get('errors') or []
+    if errors or response.get('numErrors'):
+        # Only counts and HubSpot's error categories are reported: error contexts can hold record ids.
+        categories = sorted({str(error.get('category')) for error in errors if isinstance(error, dict)})
+        raise RuntimeError(
+            f"Associations batch read returned partial errors: "
+            f"{response.get('numErrors') or len(errors)} error(s), categories: {categories or 'unknown'}")
+
+    if response.get('results') is None:
+        raise RuntimeError(f"Unexpected API response: results not in {response.keys()}")
+    return response['results']
+
+def _next_contacts_input(row, seen_cursors):
+    """
+    Return the request input for the next page of a company's associations, or None when
+    there are no more pages. Cursors are tracked per company, since different companies can
+    legitimately be handed the same cursor value.
+    """
+    after = ((row.get('paging') or {}).get('next') or {}).get('after')
+    if not after:
+        return None
+
+    company_cursors = seen_cursors.setdefault(str(row['from']['id']), set())
+    if after in company_cursors:
+        raise RuntimeError("Associations batch read returned the same page cursor twice for a company")
+    company_cursors.add(after)
+    return {'id': row['from']['id'], 'after': after}
+
+def _write_contacts_by_company_rows(row, written, writer):
+    """Write one record per associated contact; `writer` transforms and emits a record."""
+    company_id = row['from']['id']
+    for contact in row['to']:
+        # Several association labels arrive on one `to` entry, but guard against
+        # the same contact being listed more than once for the company.
+        if (company_id, contact['toObjectId']) in written:
+            continue
+        written.add((company_id, contact['toObjectId']))
+        writer({'company-id': company_id, 'contact-id': contact['toObjectId']})
+
+def _iter_contacts_by_company_rows(url, company_ids):
+    """
+    Yield the associations rows of every company, following each company's own paging cursor.
+    Companies with more contacts than fit in one response come back with a cursor and are
+    requested again, alone, until none is left.
+    """
+    inputs = [{'id': company_id} for company_id in company_ids]
+    seen_cursors = {}
+    while inputs:
+        next_inputs = []
+        for row in _get_contacts_by_company_rows(url, inputs):
+            yield row
+            next_input = _next_contacts_input(row, seen_cursors)
+            if next_input:
+                next_inputs.append(next_input)
+        inputs = next_inputs
+
 # NB> to do: support stream aliasing and field selection
 def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
     # Return state as it is if company ids list is empty
@@ -702,15 +767,16 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
 
     with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
         with metrics.record_counter(CONTACTS_BY_COMPANY) as counter:
-            body = {'inputs': [{'id': company_id} for company_id in company_ids]}
-            contacts_to_company_rows = post_search_endpoint(url, body).json()
-            for row in contacts_to_company_rows['results']:
-                for contact in row['to']:
-                    counter.increment()
-                    record = {'company-id' : row['from']['id'],
-                              'contact-id' : contact['toObjectId']}
-                    record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
-                    singer.write_record("contacts_by_company", record, time_extracted=utils.now())
+            def write_record(record):
+                counter.increment()
+                record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
+                singer.write_record("contacts_by_company", record, time_extracted=utils.now())
+
+            written = set()
+            for row in _iter_contacts_by_company_rows(url, company_ids):
+                _write_contacts_by_company_rows(row, written, write_record)
+
+    # Only advance the offset once every page of the batch has been written.
     STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
     singer.write_state(STATE)
     return STATE

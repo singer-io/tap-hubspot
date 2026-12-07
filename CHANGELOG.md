@@ -2,7 +2,7 @@
 
 ## 5.0.1
   * Migrated the v3/v4 CRM endpoints (contacts, contact_lists, list_memberships, owners, tickets, deals batch read and properties, contacts_by_company associations, custom objects and their schemas) to HubSpot's date-versioned `2026-03` APIs. The `workflows` endpoint stays on `/automation/v3` as HubSpot has not published a date-versioned equivalent. [#305](https://github.com/singer-io/tap-hubspot/pull/305)
-  * `contacts_by_company` now reads the contact id from `toObjectId` in the date-versioned associations response.
+  * Updated `contacts_by_company` to support the date-versioned associations response, including `toObjectId`, non-primary associations, pagination and handling of partial errors without advancing the state offset.
 
 ## 5.0.0
   * Migrated the deal_pipelines stream to the new HubSpot CRM Pipelines API to replace the deprecated v1 endpoint ahead of its sunset. [#312](https://github.com/singer-io/tap-hubspot/pull/312)
