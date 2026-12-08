@@ -132,6 +132,7 @@ ENDPOINTS = {
     "custom_objects_schema": f"/crm-object-schemas/{CRM_API_VERSION}/schemas",
     "custom_objects":        f"/crm/objects/{CRM_API_VERSION}/p_{{object_name}}"
 }
+IGNORED_ASSOCIATION_ERRORS = {'OBJECT_NOT_FOUND'}
 
 def get_start(state, tap_stream_id, bookmark_key, older_bookmark_key=None):
     """
@@ -692,23 +693,29 @@ default_contacts_by_company_params = {'count' : 100}
 def _get_contacts_by_company_rows(url, inputs):
     """
     Request one round of the associations batch read and return its result rows.
-    HubSpot can answer 207 (partial success), which `raise_for_status` does not
-    treat as an error, so a response carrying errors must fail the sync instead of
-    silently dropping those companies' associations.
+    HubSpot answers 207 with OBJECT_NOT_FOUND errors for companies without associations,
+    which are ignored. Any other error fails the sync so associations are not silently dropped.
     """
     response = post_search_endpoint(url, {'inputs': inputs}).json()
 
     errors = response.get('errors') or []
-    if errors or response.get('numErrors'):
-        # Only counts and HubSpot's error categories are reported: error contexts can hold record ids.
-        categories = sorted({str(error.get('category')) for error in errors if isinstance(error, dict)})
-        raise RuntimeError(
-            f"Associations batch read returned partial errors: "
-            f"{response.get('numErrors') or len(errors)} error(s), categories: {categories or 'unknown'}")
+    unexpected = sorted({
+        str(error.get('category'))
+        for error in errors
+        if not isinstance(error, dict)
+        or error.get('category') not in IGNORED_ASSOCIATION_ERRORS
+    })
+    # Errors without any detail cannot be classified. Only counts and categories are
+    # reported, since error contexts can hold record ids.
+    if unexpected or (response.get('numErrors') and not errors):
+        raise RuntimeError(f"Associations batch read returned partial errors: "
+                           f"{response.get('numErrors') or len(errors)} error(s), "
+                           f"unexpected categories: {unexpected or 'unknown'}")
 
-    if response.get('results') is None:
+    # A response made only of ignored errors may carry no results at all.
+    if response.get('results') is None and not errors:
         raise RuntimeError(f"Unexpected API response: results not in {response.keys()}")
-    return response['results']
+    return response.get('results') or []
 
 def _next_contacts_input(row, seen_cursors):
     """

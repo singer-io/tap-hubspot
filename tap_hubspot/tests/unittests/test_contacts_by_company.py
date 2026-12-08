@@ -139,14 +139,14 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
 
         message = str(ctx.exception)
         self.assertIn('2 error(s)', message)
-        self.assertIn('OBJECT_NOT_FOUND', message)
         self.assertIn('MISSING_SCOPES', message)
+        self.assertNotIn('OBJECT_NOT_FOUND', message)         # tolerated category is not reported
         for sensitive in ('999888777', '555', 'secret'):
             self.assertNotIn(sensitive, message)
         self.assertEqual(self.pairs(), [])            # validated before any result is processed
         self.mock_write_state.assert_not_called()
 
-    def test_num_errors_alone_or_errors_alone_are_detected(self):
+    def test_num_errors_alone_or_unexpected_errors_alone_are_detected(self):
         for extra in ({'numErrors': 1}, {'errors': [{'category': 'X'}]}):
             with self.subTest(extra=extra), self.assertRaises(RuntimeError):
                 self.sync([10], [response([row('10', ['101'])], **extra)])
@@ -155,6 +155,43 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
     def test_zero_errors_is_not_a_failure(self):
         self.sync([10], [response([row('10', ['101'])], numErrors=0, errors=[])])
         self.assertEqual(self.pairs(), [(10, 101)])
+
+    def test_object_not_found_errors_are_tolerated(self):
+        """Companies without associations come back as OBJECT_NOT_FOUND in a 207; the rest still sync."""
+        not_found = [{'category': 'OBJECT_NOT_FOUND', 'context': {'ids': ['20', '30']}}]
+        self.sync([10, 20, 30], [response([row('10', ['101', '102'])], numErrors=2, errors=not_found)])
+
+        self.assertEqual(self.pairs(), [(10, 101), (10, 102)])
+        self.assertEqual(self.offset(), {'offset': 30})        # state still advances
+        self.assertEqual(self.events[-1], 'state')
+
+    def test_response_made_only_of_object_not_found_errors_emits_nothing_and_advances_state(self):
+        """The failing CI scenario: no company in the batch has contacts, and results may be absent."""
+        not_found = {'numErrors': 3, 'status': 'COMPLETE_WITH_ERRORS',
+                     'errors': [{'category': 'OBJECT_NOT_FOUND'}]}
+        for body in ({**not_found, 'results': []}, not_found):
+            with self.subTest(has_results='results' in body):
+                bad = MagicMock()
+                bad.json.return_value = body
+                self.written.clear()
+                self.sync([10, 20, 30], [bad])
+                self.assertEqual(self.pairs(), [])
+                self.assertEqual(self.offset(), {'offset': 30})
+
+    def test_object_not_found_does_not_hide_a_page_cursor(self):
+        not_found = [{'category': 'OBJECT_NOT_FOUND'}]
+        self.sync([10, 20], [response([row('10', ['101'], after='a1')], numErrors=1, errors=not_found),
+                             response([row('10', ['102'])])])
+
+        self.assertEqual(self.bodies()[1], {'inputs': [{'id': '10', 'after': 'a1'}]})
+        self.assertEqual(self.pairs(), [(10, 101), (10, 102)])
+
+    def test_unexpected_error_after_tolerated_ones_still_fails(self):
+        mixed = [{'category': 'OBJECT_NOT_FOUND'}, {'category': 'RATE_LIMITS'}]
+        with self.assertRaises(RuntimeError) as ctx:
+            self.sync([10], [response([row('10', ['101'])], numErrors=2, errors=mixed)])
+        self.assertIn("['RATE_LIMITS']", str(ctx.exception))
+        self.mock_write_state.assert_not_called()
 
     def test_null_or_empty_paging_means_no_more_pages(self):
         for paging in (None, {}, {'next': None}, {'next': {}}, {'prev': {'before': 'b'}}):
