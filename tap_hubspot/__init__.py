@@ -133,6 +133,7 @@ ENDPOINTS = {
     "custom_objects":        f"/crm/objects/{CRM_API_VERSION}/p_{{object_name}}"
 }
 IGNORED_ASSOCIATION_ERRORS = {'OBJECT_NOT_FOUND'}
+UNFINISHED_BATCH_STATUSES = {'PENDING', 'PROCESSING', 'CANCELED'}
 
 def get_start(state, tap_stream_id, bookmark_key, older_bookmark_key=None):
     """
@@ -698,13 +699,13 @@ def _get_contacts_by_company_rows(url, inputs):
     """
     response = post_search_endpoint(url, {'inputs': inputs}).json()
 
+    # An unfinished batch has no usable results, so advancing the offset would skip those associations.
+    if response.get('status') in UNFINISHED_BATCH_STATUSES:
+        raise RuntimeError(f"Associations batch read did not complete: {response['status']}")
+
     errors = response.get('errors') or []
-    unexpected = sorted({
-        str(error.get('category'))
-        for error in errors
-        if not isinstance(error, dict)
-        or error.get('category') not in IGNORED_ASSOCIATION_ERRORS
-    })
+    categories = [error.get('category') if isinstance(error, dict) else None for error in errors]
+    unexpected = sorted({str(category) for category in categories if category not in IGNORED_ASSOCIATION_ERRORS})
     # Errors without any detail cannot be classified. Only counts and categories are
     # reported, since error contexts can hold record ids.
     if unexpected or (response.get('numErrors') and not errors):
@@ -733,15 +734,15 @@ def _next_contacts_input(row, seen_cursors):
     company_cursors.add(after)
     return {'id': row['from']['id'], 'after': after}
 
-def _write_contacts_by_company_rows(row, written, writer):
+def _write_contacts_by_company_rows(row, writer):
     """Write one record per associated contact; `writer` transforms and emits a record."""
     company_id = row['from']['id']
+    # Deduplicate contacts within this page, separate pages do not overlap.
+    written = set()
     for contact in row['to']:
-        # Several association labels arrive on one `to` entry, but guard against
-        # the same contact being listed more than once for the company.
-        if (company_id, contact['toObjectId']) in written:
+        if contact['toObjectId'] in written:
             continue
-        written.add((company_id, contact['toObjectId']))
+        written.add(contact['toObjectId'])
         writer({'company-id': company_id, 'contact-id': contact['toObjectId']})
 
 def _iter_contacts_by_company_rows(url, company_ids):
@@ -779,9 +780,8 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
                 record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
                 singer.write_record("contacts_by_company", record, time_extracted=utils.now())
 
-            written = set()
             for row in _iter_contacts_by_company_rows(url, company_ids):
-                _write_contacts_by_company_rows(row, written, write_record)
+                _write_contacts_by_company_rows(row, write_record)
 
     # Only advance the offset once every page of the batch has been written.
     STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])

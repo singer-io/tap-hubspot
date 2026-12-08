@@ -22,7 +22,7 @@ def row(company_id, contact_ids, after=None, types=(279,)):
 
 def response(rows=None, **extra):
     mock = MagicMock()
-    mock.json.return_value = {'results': rows if rows is not None else [], **extra}
+    mock.json.return_value = {'status': 'COMPLETE', 'results': rows if rows is not None else [], **extra}
     return mock
 
 
@@ -147,7 +147,8 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
         self.mock_write_state.assert_not_called()
 
     def test_num_errors_alone_or_unexpected_errors_alone_are_detected(self):
-        for extra in ({'numErrors': 1}, {'errors': [{'category': 'X'}]}):
+        for extra in ({'numErrors': 1}, {'errors': [{'category': 'X'}]},
+                      {'errors': ['not-a-dict']}, {'errors': [{'message': 'no category'}]}):
             with self.subTest(extra=extra), self.assertRaises(RuntimeError):
                 self.sync([10], [response([row('10', ['101'])], **extra)])
         self.mock_write_state.assert_not_called()
@@ -167,7 +168,7 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
 
     def test_response_made_only_of_object_not_found_errors_emits_nothing_and_advances_state(self):
         """The failing CI scenario: no company in the batch has contacts, and results may be absent."""
-        not_found = {'numErrors': 3, 'status': 'COMPLETE_WITH_ERRORS',
+        not_found = {'numErrors': 3, 'status': 'COMPLETE',
                      'errors': [{'category': 'OBJECT_NOT_FOUND'}]}
         for body in ({**not_found, 'results': []}, not_found):
             with self.subTest(has_results='results' in body):
@@ -210,6 +211,45 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
     def test_repeated_contact_for_the_same_company_is_written_once(self):
         self.sync([10], [response([row('10', ['101', '101', '102'])])])
         self.assertEqual(self.pairs(), [(10, 101), (10, 102)])
+
+    def test_deduplication_is_scoped_to_a_single_page(self):
+        """Pages of a company never overlap, so the set is not kept across pages (bounded memory)."""
+        self.sync([10], [response([row('10', ['101', '102'], after='a1')]),
+                         response([row('10', ['101'])])])
+
+        self.assertEqual(self.pairs(), [(10, 101), (10, 102), (10, 101)])
+
+    # unfinished batches
+    def test_unfinished_batch_status_raises_without_writing_or_advancing_state(self):
+        for status in ('PENDING', 'PROCESSING', 'CANCELED'):
+            with self.subTest(status=status):
+                self.written.clear()
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.sync([10, 20], [response([], status=status)])
+                self.assertIn(f'did not complete: {status}', str(ctx.exception))
+                self.assertEqual(self.pairs(), [])
+                self.assertEqual(self.offset(), {})
+        self.mock_write_state.assert_not_called()
+
+    def test_unfinished_status_on_a_later_page_raises_without_advancing_state(self):
+        with self.assertRaises(RuntimeError):
+            self.sync([10], [response([row('10', ['101'], after='a1')]),
+                             response([], status='PROCESSING')])
+
+        self.assertEqual(self.pairs(), [(10, 101)])           # first page was already written
+        self.mock_write_state.assert_not_called()
+        self.assertEqual(self.offset(), {})
+
+    def test_complete_and_missing_status_are_accepted(self):
+        for body in ({'status': 'COMPLETE', 'results': [row('10', ['101'])]},
+                     {'results': [row('10', ['101'])]}):
+            with self.subTest(status=body.get('status')):
+                self.written.clear()
+                ok = MagicMock()
+                ok.json.return_value = body
+                self.sync([10], [ok])
+                self.assertEqual(self.pairs(), [(10, 101)])
+                self.assertEqual(self.offset(), {'offset': 10})
 
     def test_repeated_cursor_for_a_company_raises(self):
         with self.assertRaises(RuntimeError) as ctx:
