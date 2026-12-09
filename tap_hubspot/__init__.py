@@ -71,6 +71,8 @@ CONFIG = {
     "select_fields_by_default": None,
 }
 
+CRM_API_VERSION = "2026-09"
+
 # Maps each parent stream to the endpoint key and minimal params for access probing.
 # Child streams are excluded since their access is governed by the parent.
 STREAM_ACCESS_ENDPOINTS = {
@@ -90,22 +92,22 @@ STREAM_ACCESS_ENDPOINTS = {
 }
 
 ENDPOINTS = {
-    "contacts_properties":  "/crm/v3/properties/contacts",
-    "contacts":         "/crm/v3/objects/contacts",
+    "contacts_properties":  f"/crm/properties/{CRM_API_VERSION}/contacts",
+    "contacts":             f"/crm/objects/{CRM_API_VERSION}/contacts",
 
     "companies_properties": "/companies/v2/properties",
     "companies_all":        "/companies/v2/companies/paged",
     "companies_recent":     "/companies/v2/companies/recent/modified",
     "companies_detail":     "/companies/v2/companies/{company_id}",
-    "contacts_by_company_v3": "/crm/v3/associations/company/contact/batch/read",
+    "contacts_by_company_v3": f"/crm/associations/{CRM_API_VERSION}/company/contact/batch/read",
 
     "deals_properties":     "/properties/v1/deals/properties",
     "deals_all":            "/deals/v1/deal/paged",
     "deals_recent":         "/deals/v1/deal/recent/modified",
     "deals_detail":         "/deals/v1/deal/{deal_id}",
 
-    "deals_v3_batch_read":  "/crm/v3/objects/deals/batch/read",
-    "deals_v3_properties":  "/crm/v3/properties/deals",
+    "deals_v3_batch_read":  f"/crm/objects/{CRM_API_VERSION}/deals/batch/read",
+    "deals_v3_properties":  f"/crm/properties/{CRM_API_VERSION}/deals",
 
     "deal_pipelines":       "/crm/pipelines/2026-09/deals",
 
@@ -116,20 +118,22 @@ ENDPOINTS = {
 
     "subscription_changes": "/email/public/v1/subscriptions/timeline",
     "email_events":         "/email/public/v1/events",
-    "contact_lists":        "/crm/v3/lists/search",
+    "contact_lists":        f"/crm/lists/{CRM_API_VERSION}/search",
     "forms":                "/forms/v2/forms",
     "workflows":            "/automation/v3/workflows",
-    "owners":               "/crm/v3/owners/",
+    "owners":               f"/crm/owners/{CRM_API_VERSION}",
 
-    "tickets_properties":   "/crm/v3/properties/tickets",
-    "tickets":              "/crm/v4/objects/tickets",
+    "tickets_properties":   f"/crm/properties/{CRM_API_VERSION}/tickets",
+    "tickets":              f"/crm/objects/{CRM_API_VERSION}/tickets",
 
-    "form_submissions":   "/form-integrations/v1/submissions/forms/{form_id}",
-    "list_memberships":   "/crm/v3/lists/{list_id}/memberships",
+    "form_submissions":     "/form-integrations/v1/submissions/forms/{form_id}",
+    "list_memberships":     f"/crm/lists/{CRM_API_VERSION}/{{list_id}}/memberships",
 
-    "custom_objects_schema":        "/crm/v3/schemas",
-    "custom_objects": "/crm/v3/objects/p_{object_name}"
+    "custom_objects_schema": f"/crm-object-schemas/{CRM_API_VERSION}/schemas",
+    "custom_objects":        f"/crm/objects/{CRM_API_VERSION}/p_{{object_name}}"
 }
+IGNORED_ASSOCIATION_ERRORS = {'OBJECT_NOT_FOUND'}
+UNFINISHED_BATCH_STATUSES = {'PENDING', 'PROCESSING', 'CANCELED'}
 
 def get_start(state, tap_stream_id, bookmark_key, older_bookmark_key=None):
     """
@@ -687,6 +691,77 @@ def use_recent_companies_endpoint(response):
 
 default_contacts_by_company_params = {'count' : 100}
 
+def _get_contacts_by_company_rows(url, inputs):
+    """
+    Request one round of the associations batch read and return its result rows.
+    HubSpot answers 207 with OBJECT_NOT_FOUND errors for companies without associations,
+    which are ignored. Any other error fails the sync so associations are not silently dropped.
+    """
+    response = post_search_endpoint(url, {'inputs': inputs}).json()
+
+    # An unfinished batch has no usable results, so advancing the offset would skip those associations.
+    if response.get('status') in UNFINISHED_BATCH_STATUSES:
+        raise RuntimeError(f"Associations batch read did not complete: {response['status']}")
+
+    errors = response.get('errors') or []
+    categories = [error.get('category') if isinstance(error, dict) else None for error in errors]
+    unexpected = sorted({str(category) for category in categories if category not in IGNORED_ASSOCIATION_ERRORS})
+    # Errors without any detail cannot be classified. Only counts and categories are
+    # reported, since error contexts can hold record ids.
+    if unexpected or (response.get('numErrors') and not errors):
+        raise RuntimeError(f"Associations batch read returned partial errors: "
+                           f"{response.get('numErrors') or len(errors)} error(s), "
+                           f"unexpected categories: {unexpected or 'unknown'}")
+
+    # A response made only of ignored errors may carry no results at all.
+    if response.get('results') is None and not errors:
+        raise RuntimeError(f"Unexpected API response: results not in {response.keys()}")
+    return response.get('results') or []
+
+def _next_contacts_input(row, seen_cursors):
+    """
+    Return the request input for the next page of a company's associations, or None when
+    there are no more pages. Cursors are tracked per company, since different companies can
+    legitimately be handed the same cursor value.
+    """
+    after = ((row.get('paging') or {}).get('next') or {}).get('after')
+    if not after:
+        return None
+
+    company_cursors = seen_cursors.setdefault(str(row['from']['id']), set())
+    if after in company_cursors:
+        raise RuntimeError("Associations batch read returned the same page cursor twice for a company")
+    company_cursors.add(after)
+    return {'id': row['from']['id'], 'after': after}
+
+def _write_contacts_by_company_rows(row, writer):
+    """Write one record per associated contact; `writer` transforms and emits a record."""
+    company_id = row['from']['id']
+    # Deduplicate contacts within this page, separate pages do not overlap.
+    written = set()
+    for contact in row['to']:
+        if contact['toObjectId'] in written:
+            continue
+        written.add(contact['toObjectId'])
+        writer({'company-id': company_id, 'contact-id': contact['toObjectId']})
+
+def _iter_contacts_by_company_rows(url, company_ids):
+    """
+    Yield the associations rows of every company, following each company's own paging cursor.
+    Companies with more contacts than fit in one response come back with a cursor and are
+    requested again, alone, until none is left.
+    """
+    inputs = [{'id': company_id} for company_id in company_ids]
+    seen_cursors = {}
+    while inputs:
+        next_inputs = []
+        for row in _get_contacts_by_company_rows(url, inputs):
+            yield row
+            next_input = _next_contacts_input(row, seen_cursors)
+            if next_input:
+                next_inputs.append(next_input)
+        inputs = next_inputs
+
 # NB> to do: support stream aliasing and field selection
 def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
     # Return state as it is if company ids list is empty
@@ -700,15 +775,15 @@ def _sync_contacts_by_company_batch_read(STATE, ctx, company_ids):
 
     with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
         with metrics.record_counter(CONTACTS_BY_COMPANY) as counter:
-            body = {'inputs': [{'id': company_id} for company_id in company_ids]}
-            contacts_to_company_rows = post_search_endpoint(url, body).json()
-            for row in contacts_to_company_rows['results']:
-                for contact in row['to']:
-                    counter.increment()
-                    record = {'company-id' : row['from']['id'],
-                              'contact-id' : contact['id']}
-                    record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
-                    singer.write_record("contacts_by_company", record, time_extracted=utils.now())
+            def write_record(record):
+                counter.increment()
+                record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
+                singer.write_record("contacts_by_company", record, time_extracted=utils.now())
+
+            for row in _iter_contacts_by_company_rows(url, company_ids):
+                _write_contacts_by_company_rows(row, write_record)
+
+    # Only advance the offset once every page of the batch has been written.
     STATE = singer.set_offset(STATE, "contacts_by_company", 'offset', company_ids[-1])
     singer.write_state(STATE)
     return STATE
@@ -1141,7 +1216,7 @@ def sync_contact_lists(STATE, ctx):
     url = get_url("contact_lists")
     has_synced_data = False
 
-    # HubSpot's /crm/v3/lists/search endpoint enforces a hard 10,000 record offset ceiling.
+    # HubSpot's /crm/lists/2026-09/search endpoint enforces a hard 10,000 record offset ceiling.
     # To maximize coverage:
     #   - Historic sync (no bookmark): Fetch in BOTH ascending and descending order of HS_UPDATED_AT.
     #     This gives up to ~20K unique records. After the ascending pass, `start` is updated to

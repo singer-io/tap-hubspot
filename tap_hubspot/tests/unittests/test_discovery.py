@@ -178,7 +178,7 @@ class TestForbiddenPostThroughRetryDecorator(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             tap_hubspot.do_sync({}, catalog)
         self.assertIn("Giving up on request after 5 tries with url "
-                      "https://api.hubapi.com/crm/v3/lists/search", str(ctx.exception))
+                      "https://api.hubapi.com/crm/lists/2026-09/search", str(ctx.exception))
         self.assertEqual(mock_post.call_count, 5)
 
 
