@@ -144,7 +144,7 @@ class TestTickets(unittest.TestCase):
             return_value
         )
         self.assertEqual(mocked_gen_request.call_count, 2)
-        mocked_gen_request.assert_any_call('https://api.hubapi.com/crm/objects/2026-03/tickets',
+        mocked_gen_request.assert_any_call('https://api.hubapi.com/crm/objects/2026-09/tickets',
                                            {**expected_base_param, 'archived': False}, 'results', 'paging')
-        mocked_gen_request.assert_any_call('https://api.hubapi.com/crm/objects/2026-03/tickets',
+        mocked_gen_request.assert_any_call('https://api.hubapi.com/crm/objects/2026-09/tickets',
                                            {**expected_base_param, 'archived': True}, 'results', 'paging')

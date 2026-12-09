@@ -71,7 +71,7 @@ CONFIG = {
     "select_fields_by_default": None,
 }
 
-CRM_API_VERSION = "2026-03"
+CRM_API_VERSION = "2026-09"
 
 # Maps each parent stream to the endpoint key and minimal params for access probing.
 # Child streams are excluded since their access is governed by the parent.
@@ -1216,7 +1216,7 @@ def sync_contact_lists(STATE, ctx):
     url = get_url("contact_lists")
     has_synced_data = False
 
-    # HubSpot's /crm/lists/2026-03/search endpoint enforces a hard 10,000 record offset ceiling.
+    # HubSpot's /crm/lists/2026-09/search endpoint enforces a hard 10,000 record offset ceiling.
     # To maximize coverage:
     #   - Historic sync (no bookmark): Fetch in BOTH ascending and descending order of HS_UPDATED_AT.
     #     This gives up to ~20K unique records. After the ascending pass, `start` is updated to

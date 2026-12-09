@@ -5,7 +5,7 @@ import singer
 
 from tap_hubspot import _sync_contacts_by_company_batch_read
 
-URL = 'https://api.hubapi.com/crm/associations/2026-03/company/contact/batch/read'
+URL = 'https://api.hubapi.com/crm/associations/2026-09/company/contact/batch/read'
 STREAM = 'contacts_by_company'
 
 
@@ -13,7 +13,7 @@ def labels(*type_ids):
     return [{'category': 'HUBSPOT_DEFINED', 'typeId': type_id, 'label': None} for type_id in type_ids]
 
 def row(company_id, contact_ids, after=None, types=(279,)):
-    """One result row in the 2026-03 shape; ids are strings, as in HubSpot's documentation."""
+    """One result row in the date-versioned shape; ids are strings, as in HubSpot's documentation."""
     result = {'from': {'id': company_id},
               'to': [{'toObjectId': contact_id, 'associationTypes': labels(*types)} for contact_id in contact_ids]}
     if after:
