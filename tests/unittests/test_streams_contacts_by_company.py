@@ -1,9 +1,15 @@
+"""contacts_by_company: associations batch read (paging per company, partial errors, unfinished batches) and
+its integration with the parent `companies` stream (batching, resume offsets, metadata)."""
 import unittest
 from unittest.mock import MagicMock, patch
 
 import singer
+from singer import metadata
 
-from tap_hubspot import _sync_contacts_by_company_batch_read
+from tap_hubspot.client import Client, get_url
+from tap_hubspot.streams.contacts_by_company import ContactsByCompany
+from helpers import (INTEGER, Script, capture_singer, catalog_entry, fake_api, fake_schemas, frozen_now, make_config,
+                     nested, run_stream, STRING)
 
 URL = 'https://api.hubapi.com/crm/associations/2026-09/company/contact/batch/read'
 STREAM = 'contacts_by_company'
@@ -39,21 +45,21 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
         def write_state(state):
             self.events.append('state')
 
-        patches = [patch('tap_hubspot.singer.write_record', side_effect=write_record),
-                   patch('tap_hubspot.singer.write_state', side_effect=write_state)]
+        patches = [patch('singer.write_record', side_effect=write_record),
+                   patch('singer.write_state', side_effect=write_state)]
         self.mock_write_record, self.mock_write_state = [p.start() for p in patches]
         for p in patches:
             self.addCleanup(p.stop)
 
-        self.ctx = MagicMock()
-        self.ctx.get_catalog_from_id.return_value = {
-            'metadata': [{'breadcrumb': [], 'metadata': {'selected': True}}]}
+        self.stream = ContactsByCompany(Client(make_config()), catalog_entry(STREAM, {}, key_properties=("company-id", "contact-id"),
+                                                                             replication_method="FULL_TABLE", parent="companies"))
+        self.mdata = metadata.to_map([{'breadcrumb': [], 'metadata': {'selected': True}}])
 
     def sync(self, company_ids, post_side_effect):
         self.state = {'currently_syncing': STREAM}
-        with patch('tap_hubspot.post_search_endpoint', side_effect=post_side_effect) as mock_post:
+        with patch.object(Client, 'post_search_endpoint', side_effect=post_side_effect) as mock_post:
             self.mock_post = mock_post
-            return _sync_contacts_by_company_batch_read(self.state, self.ctx, company_ids)
+            return self.stream.sync_batch(self.state, company_ids, self.mdata)
 
     def bodies(self):
         return [call[0][1] for call in self.mock_post.call_args_list]
@@ -278,6 +284,155 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
 
     def test_empty_company_list_makes_no_request(self):
         state = {'currently_syncing': STREAM}
-        with patch('tap_hubspot.post_search_endpoint') as mock_post:
-            self.assertIs(_sync_contacts_by_company_batch_read(state, self.ctx, []), state)
+        with patch.object(Client, 'post_search_endpoint') as mock_post:
+            self.assertIs(self.stream.sync_batch(state, [], self.mdata), state)
         mock_post.assert_not_called()
+
+    def test_the_stream_is_only_synced_in_batches_by_its_parent(self):
+        with self.assertRaises(NotImplementedError):
+            self.stream.sync({})
+
+
+# ------------------------------------------------------------------------------------------------ with the parent
+def companies_entry(**kwargs):
+    properties = {"portalId": INTEGER, "companyId": INTEGER, "properties": {"type": ["null", "object"]},
+                  "property_hs_lastmodifieddate": nested()}
+    return catalog_entry("companies", properties, key_properties=("companyId",),
+                         replication_key="property_hs_lastmodifieddate", **kwargs)
+
+
+def cbc_entry(selected=True):
+    return catalog_entry(STREAM, {"company-id": INTEGER, "contact-id": INTEGER}, key_properties=("company-id", "contact-id"),
+                         replication_method="FULL_TABLE", parent="companies", selected=selected)
+
+
+def modified(company_id):
+    return {"id": str(company_id), "properties": {"hs_lastmodifieddate": "2024-03-01T00:00:00.000Z"}}
+
+
+def company_list(ids, after=None):
+    body = {"results": [modified(i) for i in ids]}
+    if after is not None:
+        body["paging"] = {"next": {"after": str(after)}}
+    return body
+
+
+def listing(body):
+    mock = MagicMock()
+    mock.json.return_value = body
+    return mock
+
+
+class ParentRouter:
+    """GET side effect: the company listing pages."""
+
+    def __init__(self, *listings):
+        self.listings, self.calls = list(listings), []
+
+    def __call__(self, url, params=None):
+        self.calls.append((url, dict(params) if params else None))
+        return listing(self.listings.pop(0))
+
+
+class ParentPost:
+    """
+    POST side effect: the batch read of the companies themselves (answered here), and the scripted association
+    batch reads. `calls` / `bodies` only cover the association requests.
+    """
+
+    def __init__(self, *associations):
+        self.associations = Script(*associations)
+        self.company_reads = []
+
+    def __call__(self, url, body=None, *args, **kwargs):
+        if url == get_url("companies_batch_read"):
+            self.company_reads.append(body)
+            return listing({"status": "COMPLETE", "results": [
+                {"id": item["id"], "properties": modified(item["id"])["properties"], "propertiesWithHistory": {}}
+                for item in body["inputs"]]})
+        return self.associations(url, body, *args, **kwargs)
+
+    @property
+    def calls(self):
+        return self.associations.calls
+
+    @property
+    def bodies(self):
+        return self.associations.bodies
+
+
+class TestWithTheParentStream(unittest.TestCase):
+
+    def run_companies(self, listings, posts, state=None, child=True):
+        entries = [companies_entry()] + ([cbc_entry()] if child else [])
+        get, post = ParentRouter(*listings), ParentPost(*posts)
+        with frozen_now(), fake_schemas(*entries), capture_singer() as output, fake_api(request=get, post=post):
+            new_state = run_stream("companies", {} if state is None else state, *entries)
+        return new_state, output, get, post
+
+    def not_found(self):
+        return response([], numErrors=1, errors=[{'category': 'OBJECT_NOT_FOUND'}])
+
+    def test_company_ids_are_handed_over_in_batches_of_250_and_a_remainder(self):
+        ids = list(range(1, 301))
+        _, output, _, post = self.run_companies([company_list(ids)], [self.not_found(), self.not_found()])
+        self.assertEqual([len(b['inputs']) for b in post.bodies], [250, 50])
+        self.assertEqual(post.bodies[0]['inputs'][0], {'id': 1})
+        self.assertEqual(post.bodies[1]['inputs'][0], {'id': 251})
+        self.assertEqual(output.count("companies"), 300)
+        self.assertEqual([len(b['inputs']) for b in post.company_reads], [50] * 6)    # read with history, 50 at a time
+
+    def test_associations_are_written_for_the_companies_of_the_batch_and_the_offset_is_cleared_at_the_end(self):
+        state, output, _, _ = self.run_companies([company_list([21, 22])], [response([row('21', ['901', '902'])])])
+        self.assertEqual([(r['company-id'], r['contact-id']) for r in output.of(STREAM)], [(21, 901), (21, 902)])
+        self.assertNotIn('offset', state['bookmarks'].get(STREAM, {}))
+
+    def test_the_child_schema_has_no_bookmark_properties_and_no_alias(self):
+        _, output, _, _ = self.run_companies([company_list([21])], [self.not_found()])
+        self.assertIn((STREAM, ['company-id', 'contact-id'], None, None), output.schemas)
+
+    def test_child_records_have_no_alias(self):
+        entries = [companies_entry(alias="hubspot_companies"), cbc_entry()]
+        get, post = ParentRouter(company_list([21])), ParentPost(response([row('21', ['901'])]))
+        with frozen_now(), fake_schemas(*entries), capture_singer() as output, fake_api(request=get, post=post):
+            run_stream("companies", {}, *entries)
+        self.assertEqual(output.count("hubspot_companies"), 1)
+        self.assertEqual(output.count(STREAM), 1)
+
+    def test_only_recently_modified_companies_are_handed_over(self):
+        state = {"bookmarks": {"companies": {"property_hs_lastmodifieddate": "2024-04-01T00:00:00.000000Z"}}}
+        _, output, _, post = self.run_companies([company_list([21, 22])], [], state=state)
+        self.assertEqual(post.calls, [])                  # 2024-03-01 is older than the bookmark: nothing to read
+        self.assertEqual(output.count("companies"), 0)
+
+    def test_no_association_calls_when_the_child_is_not_selected(self):
+        _, output, _, post = self.run_companies([company_list([21])], [], child=False)
+        self.assertEqual(post.calls, [])
+        self.assertEqual(output.count(STREAM), 0)
+
+    def test_an_interrupted_association_batch_resumes_from_the_smaller_offset(self):
+        for companies_offset, child_offset, expected in [(30, 25, "25"), (5, 12, "5"), (None, 10, "10")]:
+            with self.subTest(companies=companies_offset, child=child_offset):
+                bookmarks = {STREAM: {"offset": {"offset": child_offset}}}
+                if companies_offset is not None:
+                    bookmarks["companies"] = {"offset": {"after": str(companies_offset)}}
+                _, _, get, _ = self.run_companies([company_list([])], [], state={"bookmarks": bookmarks})
+                self.assertEqual(get.calls[0][1]["after"], expected)
+
+    def test_an_interrupted_batch_overrides_a_company_offset_of_the_legacy_endpoint(self):
+        bookmarks = {STREAM: {"offset": {"offset": 12}}, "companies": {"offset": {"offset": 5}}}
+        _, _, get, _ = self.run_companies([company_list([])], [], state={"bookmarks": bookmarks})
+        self.assertEqual(get.calls[0][1]["after"], "12")
+
+    def test_without_an_interrupted_batch_the_parent_cursor_is_left_alone(self):
+        state = {"bookmarks": {"companies": {"offset": {"after": "30"}}}}
+        _, _, get, _ = self.run_companies([company_list([])], [], state=state)
+        self.assertEqual(get.calls[0][1]["after"], "30")
+
+    def test_a_failing_batch_stops_the_parent_and_keeps_the_offset_for_the_next_run(self):
+        with self.assertRaises(RuntimeError):
+            self.run_companies([company_list([21, 22])], [response([], status='PROCESSING')])
+
+
+if __name__ == "__main__":
+    unittest.main()

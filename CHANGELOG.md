@@ -1,9 +1,12 @@
 # Changelog
 
-## 5.1.0
-  * Migrated the v3/v4 CRM endpoints (contacts, contact_lists, list_memberships, owners, tickets, deals batch read and properties, contacts_by_company associations, custom objects and their schemas) to HubSpot's date-versioned `2026-09` APIs, which have the longest support window. The `workflows` endpoint stays on `/automation/v3` as HubSpot has not published a date-versioned equivalent. [#305](https://github.com/singer-io/tap-hubspot/pull/305)
+## 6.0.0
+  * Reimplemented the tap using a class-based stream architecture with a shared API client and reusable stream base classes.
+  * Upgraded `singer-python` to 6.9.0 and `backoff` to 2.2.1
+  * Fixed the `companies` stream modifying shared default request parameters when updating its paging offset.
+  * Migrated supported CRM endpoints (contacts, contact_lists, list_memberships, owners, tickets, deals batch read and properties, contacts_by_company associations, custom objects and their schemas) to HubSpot's date-versioned `2026-09` APIs, which have the longest support window. The `workflows` endpoint stays on `/automation/v3` as HubSpot has not published a date-versioned equivalent.
   * Updated `contacts_by_company` to support the date-versioned associations response, including `toObjectId`, non-primary associations, pagination and handling of partial errors without advancing the state offset.
-  * Note for downstream consumers: `contacts_by_company` now includes contacts associated through non-primary company associations, which may increase the number of records returned during syncs. Downstream consumers should account for the increased record volume.
+  * Note for downstream consumers: `contacts_by_company` now includes contacts associated through non-primary company associations, which may increase the number of records returned during syncs. Downstream consumers should account for the increased record volume. [#305](https://github.com/singer-io/tap-hubspot/pull/305)
 
 ## 5.0.0
   * Migrated the deal_pipelines stream to the new HubSpot CRM Pipelines API to replace the deprecated v1 endpoint ahead of its sunset. [#312](https://github.com/singer-io/tap-hubspot/pull/312)

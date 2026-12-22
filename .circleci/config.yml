@@ -40,6 +40,7 @@ jobs:
           command: |
             source /usr/local/share/virtualenvs/dev_env.sh
             source /usr/local/share/virtualenvs/tap-hubspot/bin/activate
+            uv pip install pylint
             # BUG https://jira.talendforge.org/browse/TDL-15447
             echo "Disabling the following $PYLINT_DISABLE_LIST"
             pylint tap_hubspot -d "$PYLINT_DISABLE_LIST,too-many-positional-arguments,consider-using-max-builtin,possibly-used-before-assignment,inconsistent-return-statements,unnecessary-lambda-assignment,unspecified-encoding,use-yield-from"
@@ -48,9 +49,8 @@ jobs:
           command: |
             source /usr/local/share/virtualenvs/dev_env.sh
             source /usr/local/share/virtualenvs/tap-hubspot/bin/activate
-            uv pip install nose2 coverage
-            nose2 --start-dir tap_hubspot/tests
-            nose2 --verbose --with-coverage --coverage-report html --coverage tap_hubspot --start-dir tap_hubspot/tests/unittests
+            uv pip install pytest coverage
+            coverage run -m pytest tests/unittests
             coverage html
       - store_test_results:
           path: test_output/report.xml

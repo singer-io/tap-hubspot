@@ -46,6 +46,101 @@ As an alternative to OAuth 2.0 authentication during development, you may specif
 
 To use an API key, include a `hapikey` configuration variable in your `config.json` and set it to the value of your HubSpot API key. Any OAuth authentication parameters in your `config.json` **will be ignored** if this key is present!
 
+## Development
+
+### Code layout
+
+The tap follows the class-based Singer layout:
+
+| Module | Responsibility |
+|---|---|
+| `tap_hubspot/client.py` | `Client` (authentication, requests, retries, access probing) and the endpoint registry |
+| `tap_hubspot/discover.py`, `schema.py` | Catalog generation, dynamic property schemas, catalog metadata |
+| `tap_hubspot/sync.py` | Sync orchestration: stream selection, resume order, parent/child wiring, error handling |
+| `tap_hubspot/streams/abstracts.py` | `BaseStream` and the shared pagination styles (`V3ObjectStream`, `WindowedStream`, `LegacyOffsetStream`) |
+| `tap_hubspot/streams/crm_history.py` | Companies and deals: cursor-paged listing plus batch read with property history on the date-versioned objects API |
+| `tap_hubspot/streams/*.py` | One class per stream; `streams/__init__.py` holds the `STREAMS` registry |
+
+## Quick Start
+
+1. Install
+
+    Clone this repository, and then install using setup.py. We recommend using a virtualenv:
+
+    ```bash
+    > virtualenv -p python3 venv
+    > source venv/bin/activate
+    > python setup.py install
+    OR
+    > cd .../tap-hubspot
+    > pip install -e .
+    ```
+2. Dependent libraries. The following dependent libraries were installed.
+    ```bash
+    > pip install singer-python
+    > pip install target-stitch
+    > pip install target-json
+
+    ```
+    - [singer-tools](https://github.com/singer-io/singer-tools)
+    - [target-stitch](https://github.com/singer-io/target-stitch)
+
+3. Run the Tap in Discovery Mode
+    This creates a catalog.json for selecting objects/fields to integrate:
+    ```bash
+    tap-hubspot --config config.json --discover > catalog.json
+    ```
+   See the Singer docs on discovery mode
+   [here](https://github.com/singer-io/getting-started/blob/master/docs/DISCOVERY_MODE.md#discovery-mode).
+
+4. Run the Tap in Sync Mode (with catalog) and [write out to state file](https://github.com/singer-io/getting-started/blob/master/docs/RUNNING_AND_DEVELOPING.md#running-a-singer-tap-with-a-singer-target)
+
+    For Sync mode:
+    ```bash
+    > tap-hubspot --config tap_config.json --catalog catalog.json > state.json
+    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
+    ```
+    To load to json files to verify outputs:
+    ```bash
+    > tap-hubspot --config tap_config.json --catalog catalog.json | target-json > state.json
+    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
+    ```
+    To pseudo-load to [Stitch Import API](https://github.com/singer-io/target-stitch) with dry run:
+    ```bash
+    > tap-hubspot --config tap_config.json --catalog catalog.json | target-stitch --config target_config.json --dry-run > state.json
+    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
+    ```
+
+5. Test the Tap
+    While developing the Hubspot tap, the following utilities were run in accordance with Singer.io best practices:
+    Pylint to improve [code quality](https://github.com/singer-io/getting-started/blob/master/docs/BEST_PRACTICES.md#code-quality):
+    ```bash
+    > pylint tap_hubspot -d missing-docstring -d logging-format-interpolation -d too-many-locals -d too-many-arguments
+    ```
+    Pylint test resulted in the following score:
+    ```bash
+    Your code has been rated at 9.67/10
+    ```
+
+    To [check the tap](https://github.com/singer-io/singer-tools#singer-check-tap) and verify working:
+    ```bash
+    > tap_hubspot --config tap_config.json --catalog catalog.json | singer-check-tap > state.json
+    > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
+    ```
+
+    #### Unit Tests
+
+    Unit tests may be run with the following.
+
+    ```
+    python -m pytest --verbose
+    ```
+
+    Note, you may need to install test dependencies.
+
+    ```
+    pip install -e .'[dev]'
+    ```
 ---
 
-Copyright &copy; 2017 Stitch
+Copyright &copy; 2019 Stitch
