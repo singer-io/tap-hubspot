@@ -128,7 +128,7 @@ class HubspotBaseCase(BaseCase):
                 BaseCase.OBEYS_START_DATE: True
             },
             "forms": {
-                BaseCase.PRIMARY_KEYS: {"guid"},
+                BaseCase.PRIMARY_KEYS: {"id"},
                 BaseCase.REPLICATION_METHOD: BaseCase.INCREMENTAL,
                 BaseCase.REPLICATION_KEYS: {"updatedAt"},
                 BaseCase.OBEYS_START_DATE: True
@@ -147,10 +147,10 @@ class HubspotBaseCase(BaseCase):
                 BaseCase.OBEYS_START_DATE: True  # TODO is this a BUG?
             },
             "subscription_changes": {
-                BaseCase.PRIMARY_KEYS: {"timestamp", "portalId", "recipient"},
+                BaseCase.PRIMARY_KEYS: {"id"},
                 BaseCase.REPLICATION_METHOD: BaseCase.INCREMENTAL,
-                BaseCase.REPLICATION_KEYS: {"startTimestamp"},
-                BaseCase.API_LIMIT: 1000,
+                BaseCase.REPLICATION_KEYS: {"occurredAt"},
+                BaseCase.API_LIMIT: 100,
                 BaseCase.OBEYS_START_DATE: True
             },
             "workflows": {

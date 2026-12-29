@@ -10,8 +10,16 @@ def main_impl():
 
     config = {**default_config(), **args.config}
 
-    if config['api_key'] is None and (config['redirect_uri'] is None or config['client_id'] is None or config['client_secret'] is None or config['refresh_token'] is None):
-        raise ValueError('Config must contain "api_key" or all of ("redirect_uri", "client_id", "client_secret", "refresh_token")')
+    if config['api_key'] is None and (
+        config['redirect_uri'] is None
+        or config['client_id'] is None
+        or config['client_secret'] is None
+        or config['refresh_token'] is None
+    ):
+        raise ValueError(
+            'Config must contain "api_key" or all of '
+            '("redirect_uri", "client_id", "client_secret", "refresh_token")'
+        )
 
     state = {}
 

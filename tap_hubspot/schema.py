@@ -1,4 +1,3 @@
-# pylint: disable=line-too-long
 import json
 import os
 
@@ -7,7 +6,8 @@ from singer import utils
 
 from tap_hubspot.client import get_url
 
-V3_PREFIXES = {'hs_v2_date_entered', 'hs_v2_date_exited', 'hs_v2_latest_time_in'}
+# Streams emitted as the date-versioned objects API returns them
+CRM_OBJECT_ENTITIES = ("companies", "deals")
 
 def get_field_type_schema(field_type):
     if field_type == "bool":
@@ -18,25 +18,10 @@ def get_field_type_schema(field_type):
                 "format": "date-time"}
 
     if field_type == "number":
-        # A value like 'N/A' can be returned for this type,
-        # so we have to let this be a string sometimes
+        # HubSpot may return non-numeric values such as 'N/A'
         return {"type": ["null", "number", "string"]}
 
     return {"type": ["null", "string"]}
-
-def get_field_schema(field_type, extras=False):
-    if extras:
-        return {
-            "type": ["null", "object"],
-            "properties": {
-                "value": get_field_type_schema(field_type),
-                "timestamp": get_field_type_schema("datetime"),
-                "source": get_field_type_schema("string"),
-                "sourceId": get_field_type_schema("string"),
-            }
-        }
-
-    return get_field_type_schema(field_type)
 
 def parse_custom_schema(entity_name, data, is_custom_object=False):
     if is_custom_object:
@@ -51,19 +36,32 @@ def parse_custom_schema(entity_name, data, is_custom_object=False):
         }
 
     return {
-        field['name']: get_field_schema(field['type'], entity_name != 'contacts')
+        field['name']: get_field_type_schema(field['type'])
         for field in data
     }
 
+def history_schema():
+    """Schema for property history entries."""
+    return {
+        "type": ["null", "array"],
+        "items": {
+            "type": ["null", "object"],
+            "properties": {
+                "value": {"type": ["null", "string"]},
+                "timestamp": {"type": ["null", "string"], "format": "date-time"},
+                "sourceType": {"type": ["null", "string"]},
+                "sourceId": {"type": ["null", "string"]},
+                "sourceLabel": {"type": ["null", "string"]},
+                "updatedByUserId": {"type": ["null", "integer"]},
+            },
+        },
+    }
+
 def get_custom_schema(entity_name, client):
-    # The properties API returns {"results": [...]}. `dataSensitivity` is left at its default
-    # (non_sensitive) because the legacy v1/v2 property endpoints never exposed sensitive properties.
+    # Fetch property definitions, deal stage properties are included in the same response.
+    # Preserve the default non-sensitive metadata behavior.
     res = client.request(get_url(entity_name + "_properties")).json()
     return parse_custom_schema(entity_name, res if entity_name == "tickets" else res["results"])
-
-def get_v3_schema(entity_name, client):
-    url = get_url("deals_v3_properties")
-    return parse_custom_schema(entity_name, client.request(url).json()['results'])
 
 def get_abs_path(path):
     return os.path.join(os.path.dirname(os.path.realpath(__file__)), path)
@@ -78,13 +76,15 @@ def load_schema(entity_name, client):
             "properties": custom_schema,
         }
 
-        if entity_name in ["deals"]:
-            v3_schema = get_v3_schema(entity_name, client)
-            for key, value in v3_schema.items():
-                if any(prefix in key for prefix in V3_PREFIXES):
-                    custom_schema[key] = value
+        if entity_name in CRM_OBJECT_ENTITIES:
+            # Preserve the Objects API structure, including property history.
+            schema['properties']['propertiesWithHistory'] = {
+                "type": ["null", "object"],
+                "properties": {name: history_schema() for name in custom_schema},
+            }
+            return schema
 
-        # Move properties to top level
+        # Flatten custom properties for legacy stream schemas.
         custom_schema_top_level = {'property_{}'.format(k): v for k, v in custom_schema.items()}
         schema['properties'].update(custom_schema_top_level)
 
@@ -125,7 +125,7 @@ def get_metadata(stream, schema):
         else:
             mdata = metadata.write(mdata, ('properties', field_name), 'inclusion', 'available')
 
-    # The engagements stream has nested data that we synthesize; The engagement field needs to be automatic
+    # Keep synthesized engagement fields automatically selected.
     if stream.tap_stream_id == "engagements":
         mdata = metadata.write(mdata, ('properties', 'engagement'), 'inclusion', 'automatic')
         mdata = metadata.write(mdata, ('properties', 'lastUpdated'), 'inclusion', 'automatic')

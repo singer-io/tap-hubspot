@@ -91,6 +91,70 @@ class TestRetries(unittest.TestCase):
 
 
 @patch("time.sleep")
+class TestGiveUpDoesNotLogRequestBodies(unittest.TestCase):
+    """A POST body holds CRM object ids and payloads: retry exhaustion may name the endpoint, never the body."""
+
+    BODY = {"inputs": [{"id": "9876543"}], "properties": ["email"], "filters": [{"value": "jane.doe@example.com"}]}
+    SENSITIVE = ("9876543", "jane.doe@example.com", "filters", "inputs")
+
+    def setUp(self):
+        self.client = Client(make_config())
+
+    def assert_safe(self, logs, ctx):
+        text = "\n".join(logs.output) + str(ctx.exception)
+        for sensitive in self.SENSITIVE:
+            self.assertNotIn(sensitive, text)
+        self.assertNotIn("test-api-key", text)
+        self.assertIn(f"Giving up on request after 5 tries with url {URL}", str(ctx.exception))
+
+    @patch("requests.Session.post", return_value=make_response(500, b"{}", "Server Error"))
+    def test_post_body_is_not_in_the_exception_or_the_logs(self, mock_post, mock_sleep):
+        with self.assertLogs("backoff", level="INFO") as logs, self.assertRaises(Exception) as ctx:
+            self.client.post_search_endpoint(URL, self.BODY)
+        self.assertEqual(mock_post.call_count, 5)
+        self.assert_safe(logs, ctx)
+        self.assertEqual(str(ctx.exception), f"Giving up on request after 5 tries with url {URL}")
+
+    @patch("requests.Session.post", return_value=make_response(500, b"{}", "Server Error"))
+    def test_post_body_given_as_a_keyword_and_query_params_are_not_logged_either(self, mock_post, mock_sleep):
+        with self.assertLogs("backoff", level="INFO") as logs, self.assertRaises(Exception) as ctx:
+            self.client.post_search_endpoint(url=URL, data=self.BODY, params={"archived": "false"})
+        self.assert_safe(logs, ctx)
+
+    @patch("requests.Session.post", side_effect=requests.exceptions.Timeout("timed out"))
+    def test_timeouts_of_a_post_do_not_log_the_body(self, mock_post, mock_sleep):
+        with self.assertLogs("backoff", level="INFO") as logs, self.assertRaises(Exception) as ctx:
+            self.client.post_search_endpoint(URL, self.BODY)
+        self.assert_safe(logs, ctx)
+        self.assertIn("timed out", "\n".join(logs.output))          # the failure reason is still logged
+
+    @patch("requests.Session.post", return_value=make_response(500, b"{}", "Server Error"))
+    def test_token_values_in_a_post_body_are_not_logged(self, mock_post, mock_sleep):
+        body = {"access_token": "tok-abc-123", "refresh_token": "ref-xyz-789", "client_secret": "s3cr3t-value"}
+        with self.assertLogs("backoff", level="INFO") as logs, self.assertRaises(Exception) as ctx:
+            self.client.post_search_endpoint(URL, body)
+        text = "\n".join(logs.output) + str(ctx.exception)
+        for secret in ("tok-abc-123", "ref-xyz-789", "s3cr3t-value"):
+            self.assertNotIn(secret, text)
+
+    @patch.object(requests.Session, "send", return_value=make_response(500))
+    def test_get_requests_still_name_the_url_and_the_query_parameters(self, mock_send, mock_sleep):
+        for call, expected in [(lambda: self.client.request(URL), f"url {URL} and params {{}}"),
+                               (lambda: self.client.request(url=URL), f"url {URL} and params {{}}"),
+                               (lambda: self.client.request(URL, params={"after": "7"}), f"url {URL} and params {{'after': '7'}}")]:
+            with self.subTest(expected=expected), self.assertRaises(Exception) as ctx:
+                call()
+            self.assertIn(expected, str(ctx.exception))
+
+    @patch.object(requests.Session, "send", return_value=make_response(500))
+    def test_credential_parameters_of_a_get_are_masked(self, mock_send, mock_sleep):
+        with self.assertRaises(Exception) as ctx:
+            self.client.request(URL, {"access_token": "tok-abc-123", "limit": 1})
+        self.assertNotIn("tok-abc-123", str(ctx.exception))
+        self.assertIn("'access_token': '**********'", str(ctx.exception))
+
+
+@patch("time.sleep")
 class TestErrorMapping(unittest.TestCase):
 
     def setUp(self):
@@ -182,16 +246,27 @@ class TestAuthentication(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 1)
         self.assertEqual(mock_post.call_args.args[0], "https://api.hubapi.com/oauth/2026-03/token")
         payload = mock_post.call_args.kwargs["data"]
-        self.assertEqual(payload, {"grant_type": "refresh_token", "redirect_uri": "https://example.com/cb",
-                                   "refresh_token": "refresh-0", "client_id": "cid", "client_secret": "secret"})
-        self.assertEqual(client.config["refresh_token"], "refresh-1")      # the rotated refresh token is kept
-        self.assertGreater(client.config["token_expires"], datetime.datetime.utcnow())
+        self.assertEqual(payload,
+                         {"grant_type": "refresh_token",
+                          "redirect_uri": "https://example.com/cb",
+                          "refresh_token": "refresh-0",
+                          "client_id": "cid",
+                          "client_secret": "secret"})
+        self.assertEqual(client.config["refresh_token"], "refresh-1") # the rotated refresh token is kept
+        self.assertGreater(
+            client.config["token_expires"],
+            datetime.datetime.now(datetime.timezone.utc)
+        )
 
     @patch("requests.Session.post", return_value=make_response(
         200, b'{"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}'))
     def test_oauth_refreshes_an_expired_token(self, mock_post):
-        config = self.oauth_config(access_token="stale",
-                                   token_expires=datetime.datetime.utcnow() - datetime.timedelta(seconds=1))
+        config = self.oauth_config(
+            access_token="stale",
+            token_expires=(
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)
+                )
+            )
         _, headers = Client(config).get_params_and_headers({})
         self.assertEqual(headers, {"Authorization": "Bearer access-2"})
         self.assertEqual(mock_post.call_count, 1)

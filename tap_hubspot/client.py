@@ -22,7 +22,7 @@ BASE_URL = "https://api.hubapi.com"
 DEFAULT_CHUNK_SIZE = 1000 * 60 * 60 * 24
 
 def default_config():
-    """A fresh copy of the default settings; values from config.json are layered on top by the Client."""
+    """Return default configuration values."""
     return {
         "access_token": None,
         "token_expires": None,
@@ -46,14 +46,16 @@ CRM_API_VERSION = "2026-09"
 # Maps each parent stream to the endpoint key and minimal params for access probing.
 # Child streams are excluded since their access is governed by the parent.
 STREAM_ACCESS_ENDPOINTS = {
-    "subscription_changes": {"endpoint": "subscription_changes", "params": {"startTimestamp": 0, "endTimestamp": 1, "limit": 1}},
+    "subscription_changes": {"endpoint": "subscription_changes", "params": [
+        {"eventType": "e_communication_subscription_status_updated", "limit": 1},
+        {"eventType": "e_communication_channel_consent_updated", "limit": 1}]},
     "email_events":         {"endpoint": "email_events", "params": {"startTimestamp": 0, "endTimestamp": 1, "limit": 1}},
     "contacts":             {"endpoint": "contacts", "params": {"limit": 1}},
     "deals":                {"endpoint": "deals_all", "params": {"limit": 1}},
     "companies":            {"endpoint": "companies_all", "params": {"limit": 1}},
     "tickets":              {"endpoint": "tickets", "params": {"limit": 1}},
     "owners":               {"endpoint": "owners", "params": {"limit": 1}},
-    "forms":                {"endpoint": "forms"},
+    "forms":                {"endpoint": "forms", "params": {"formTypes": "hubspot", "limit": 1}},
     "workflows":            {"endpoint": "workflows"},
     "contact_lists":        {"endpoint": "contact_lists", "method": "POST", "body": {"count": 1}},
     "engagements":          {"endpoint": "engagements_modified_after", "params": {"limit": 1}},
@@ -68,17 +70,14 @@ ENDPOINTS = {
     "companies_properties": f"/crm/properties/{CRM_API_VERSION}/companies",
     "companies_all":        f"/crm/objects/{CRM_API_VERSION}/companies",
     "companies_batch_read": f"/crm/objects/{CRM_API_VERSION}/companies/batch/read",
-    "companies_recent":     "/companies/v2/companies/recent/modified",
     "contacts_by_company_v3": f"/crm/associations/{CRM_API_VERSION}/company/contact/batch/read",
 
     "deals_properties":     f"/crm/properties/{CRM_API_VERSION}/deals",
-    # 0-3 is the object type id of deals, the form used in HubSpot's reference for the generic objects API
+    # HubSpot's generic Objects API uses object type ID 0-3 for deals.
     "deals_all":            f"/crm/objects/{CRM_API_VERSION}/0-3",
-    "deals_recent":         "/deals/v1/deal/recent/modified",
-    "deals_detail":         "/deals/v1/deal/{deal_id}",
 
     "deals_v3_batch_read":  f"/crm/objects/{CRM_API_VERSION}/deals/batch/read",
-    "deals_v3_properties":  f"/crm/properties/{CRM_API_VERSION}/deals",
+    "deals_associations_batch_read": f"/crm/associations/{CRM_API_VERSION}/deal/{{to_object_type}}/batch/read",
 
     "deal_pipelines":       f"/crm/pipelines/{CRM_API_VERSION}/deals",
 
@@ -87,10 +86,11 @@ ENDPOINTS = {
 
     "engagements_modified_after": "/engagements/v1/engagements/modified/after",
 
-    "subscription_changes": "/email/public/v1/subscriptions/timeline",
+    # Communication preferences migration guide: the subscription timeline is now served as events
+    "subscription_changes": f"/events/event-occurrences/{CRM_API_VERSION}",
     "email_events":         "/email/public/v1/events",
     "contact_lists":        f"/crm/lists/{CRM_API_VERSION}/search",
-    "forms":                "/forms/v2/forms",
+    "forms":                "/marketing/v3/forms",
     "workflows":            "/automation/v3/workflows",
     "owners":               f"/crm/owners/{CRM_API_VERSION}",
 
@@ -148,36 +148,38 @@ def format_forbidden_reason(error, config):
 
     return sanitize_error_message(raw_error or "HTTP 403 Forbidden", config)
 
-def on_giveup(details):
-    # The first positional argument of the decorated methods is the client itself.
-    client, *args = details['args']
-    if len(args) == 2:
-        url, params = args
-    else:
-        url = tuple(args)
-        params = {}
+CREDENTIAL_PARAMS = {'hapikey', 'api_key', 'access_token', 'refresh_token', 'client_secret'}
 
-    # A plain Exception is kept: callers and the logs have always seen this error type.
+def describe_request(details):
+    """Return safe request details for logging without exposing POST bodies."""
+    # The first positional argument of the decorated methods is the client itself.
+    _, url, *rest = details['args'] if len(details['args']) > 1 else (None, details['kwargs'].get('url'))
+    if details['target'].__name__ != 'request':
+        return f"url {url}"
+    params = rest[0] if rest else details['kwargs'].get('params')
+    params = {key: '**********' if key in CREDENTIAL_PARAMS else value for key, value in (params or {}).items()}
+    return f"url {url} and params {params}"
+
+def on_giveup(details):
+    client = details['args'][0]
+    # Preserve the existing exception type.
     raise Exception(sanitize_error_message(  # pylint: disable=broad-exception-raised
-        f"Giving up on request after {details['tries']} tries with url {url} and params {params}", client.config))
+        f"Giving up on request after {details['tries']} tries with {describe_request(details)}", client.config))
 
 def _failure_reason(details):
-    """The failed attempt's exception as `Type: message`, the way backoff's default handlers print it."""
-    # backoff >= 2 passes the exception in `details`; the handlers also run inside the `except` block.
+    """Format the exception from a failed request attempt."""
+    # Backoff 2.x provides the exception in details.
     exc = details.get('exception') or sys.exc_info()[1]
     return traceback.format_exception_only(type(exc), exc)[-1].rstrip("\n")
 
 def log_backoff(details):
-    """
-    Same message as backoff's default handler, but credentials are redacted: `requests` puts the
-    full URL (including a `hapikey` query parameter) in its exception messages.
-    """
+    """Log retry attempts with credentials redacted."""
     client = details['args'][0]
     logging.getLogger('backoff').info("Backing off %s(...) for %.1fs (%s)", details['target'].__name__,
                                       details['wait'], sanitize_error_message(_failure_reason(details), client.config))
 
 def log_giveup(details):
-    """Same message as backoff's default give-up handler, with credentials redacted."""
+    """Log exhausted retries with credentials redacted"""
     client = details['args'][0]
     logging.getLogger('backoff').error("Giving up %s(...) after %d tries (%s)", details['target'].__name__,
                                        details['tries'], sanitize_error_message(_failure_reason(details), client.config))
@@ -207,19 +209,16 @@ class Client:
     """
 
     def __init__(self, config=None, session=None):
-        # The client owns its configuration (a copy, with defaults filled in) and its HTTP session.
-        # Rotated OAuth tokens are kept in `self.config`.
+        # Keep configuration and refreshed OAuth tokens on the client instance.
         self.config = {**default_config(), **(config or {})}
         self.session = session or requests.Session()
 
     def get_request_timeout(self):
-        # Get `request_timeout` value from config.
+        # Use the configured timeout, or the default when unset or zero.
         config_request_timeout = self.config.get('request_timeout')
-        # if config request_timeout is other than 0, "0" or "" then use request_timeout
         if config_request_timeout and float(config_request_timeout):
             request_timeout = float(config_request_timeout)
         else:
-            # If value is 0, "0", "" or not passed then it set default to 300 seconds.
             request_timeout = REQUEST_TIMEOUT
         return request_timeout
 
@@ -232,7 +231,11 @@ class Client:
             "client_secret": self.config['client_secret'],
         }
 
-        resp = self.session.post(BASE_URL + "/oauth/2026-03/token", data=payload, timeout=self.get_request_timeout())
+        resp = self.session.post(
+            BASE_URL + "/oauth/2026-03/token",
+            data=payload,
+            timeout=self.get_request_timeout()
+        )
         if resp.status_code == 403:
             raise InvalidAuthException(resp.content)
 
@@ -241,24 +244,20 @@ class Client:
         self.config['access_token'] = auth['access_token']
         self.config['refresh_token'] = auth['refresh_token']
         self.config['token_expires'] = (
-            datetime.datetime.utcnow() +
+            datetime.datetime.now(datetime.timezone.utc) +
             datetime.timedelta(seconds=auth['expires_in'] - 600))
         LOGGER.info("Token refreshed. Expires at %s", self.config['token_expires'])
 
     def get_params_and_headers(self, params):
-        """
-        This function makes a params object and headers object based on the
-        authentication values available. If there is an `hapikey` in the config, we
-        need that in `params` and not in the `headers`. Otherwise, we need to get an
-        `access_token` to put in the `headers` and not in the `params`
-        """
+        """Build authentication headers and query parameters"""
         params = params or {}
         hapikey = self.config['hapikey']
         api_key = self.config['api_key']
         if api_key is not None:
             headers = {'Authorization': f"Bearer {self.config['api_key']}"}
         elif hapikey is None:
-            if self.config['token_expires'] is None or self.config['token_expires'] < datetime.datetime.utcnow():
+            if (self.config['token_expires'] is None or
+                self.config['token_expires'] < datetime.datetime.now(datetime.timezone.utc)):
                 self.acquire_access_token_from_refresh_token()
             headers = {'Authorization': f"Bearer {self.config['access_token']}"}
         else:
@@ -311,8 +310,7 @@ class Client:
                 raise InvalidAuthException(
                     f"HTTP 401 Unauthorized. Verify the configured credentials or OAuth token. {reason}"
                 )
-            # Only the discovery probe opts in: do_sync logs SourceUnavailableException
-            # and exits 0, which would hide a forbidden POST during sync.
+            # Only discovery probes treat a forbidden POST as an unavailable stream.
             if resp.status_code == 403 and forbidden_as_unavailable:
                 raise SourceUnavailableException(resp.content)
 
@@ -338,20 +336,25 @@ class Client:
         url = get_url(endpoint)
         method = access_config.get("method", "GET")
         params = access_config.get("params")
+        # All request variants must succeed for the stream to be accessible.
+        variants = params if isinstance(params, list) else [params]
 
         is_accessible, reason = True, None
-        try:
-            if method == "POST":
-                body = access_config.get("body", {})
-                self.post_search_endpoint(url, body, params=params, forbidden_as_unavailable=True)
-            else:
-                self.request(url, params=params)
-        except SourceUnavailableException as exc:
-            is_accessible, reason = False, format_forbidden_reason(exc, self.config)
-        except requests.exceptions.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code == 403:
+        for variant in variants:
+            try:
+                if method == "POST":
+                    body = access_config.get("body", {})
+                    self.post_search_endpoint(url, body, params=variant, forbidden_as_unavailable=True)
+                else:
+                    self.request(url, params=dict(variant) if variant else variant)
+            except SourceUnavailableException as exc:
                 is_accessible, reason = False, format_forbidden_reason(exc, self.config)
-            else:
-                raise
+            except requests.exceptions.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code == 403:
+                    is_accessible, reason = False, format_forbidden_reason(exc, self.config)
+                else:
+                    raise
+            if not is_accessible:
+                break
 
         return (is_accessible, reason) if return_reason else is_accessible

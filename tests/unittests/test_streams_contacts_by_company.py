@@ -8,11 +8,12 @@ from singer import metadata
 
 from tap_hubspot.client import Client, get_url
 from tap_hubspot.streams.contacts_by_company import ContactsByCompany
-from helpers import (INTEGER, Script, capture_singer, catalog_entry, fake_api, fake_schemas, frozen_now, make_config,
-                     nested, run_stream, STRING)
+from helpers import (DATETIME, INTEGER, Script, capture_singer, catalog_entry, fake_api, fake_schemas, frozen_now,
+                     make_config, run_stream, STRING)
 
 URL = 'https://api.hubapi.com/crm/associations/2026-09/company/contact/batch/read'
 STREAM = 'contacts_by_company'
+FRESH = "2024-06-01T12:00:00.000000Z"       # the frozen sync start
 
 
 def labels(*type_ids):
@@ -295,10 +296,8 @@ class ContactsByCompanyBatchReadTests(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------ with the parent
 def companies_entry(**kwargs):
-    properties = {"portalId": INTEGER, "companyId": INTEGER, "properties": {"type": ["null", "object"]},
-                  "property_hs_lastmodifieddate": nested()}
-    return catalog_entry("companies", properties, key_properties=("companyId",),
-                         replication_key="property_hs_lastmodifieddate", **kwargs)
+    properties = {"id": STRING, "updatedAt": DATETIME, "properties": {"type": ["null", "object"]}}
+    return catalog_entry("companies", properties, key_properties=("id",), replication_key="updatedAt", **kwargs)
 
 
 def cbc_entry(selected=True):
@@ -307,7 +306,7 @@ def cbc_entry(selected=True):
 
 
 def modified(company_id):
-    return {"id": str(company_id), "properties": {"hs_lastmodifieddate": "2024-03-01T00:00:00.000Z"}}
+    return {"id": str(company_id), "updatedAt": "2024-03-01T00:00:00.000Z"}
 
 
 def company_list(ids, after=None):
@@ -331,7 +330,10 @@ class ParentRouter:
 
     def __call__(self, url, params=None):
         self.calls.append((url, dict(params) if params else None))
-        return listing(self.listings.pop(0))
+        page = self.listings.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return listing(page)
 
 
 class ParentPost:
@@ -348,7 +350,7 @@ class ParentPost:
         if url == get_url("companies_batch_read"):
             self.company_reads.append(body)
             return listing({"status": "COMPLETE", "results": [
-                {"id": item["id"], "properties": modified(item["id"])["properties"], "propertiesWithHistory": {}}
+                {"id": item["id"], "properties": {}, "propertiesWithHistory": {}}
                 for item in body["inputs"]]})
         return self.associations(url, body, *args, **kwargs)
 
@@ -400,7 +402,7 @@ class TestWithTheParentStream(unittest.TestCase):
         self.assertEqual(output.count(STREAM), 1)
 
     def test_only_recently_modified_companies_are_handed_over(self):
-        state = {"bookmarks": {"companies": {"property_hs_lastmodifieddate": "2024-04-01T00:00:00.000000Z"}}}
+        state = {"bookmarks": {"companies": {"updatedAt": "2024-04-01T00:00:00.000000Z"}}}
         _, output, _, post = self.run_companies([company_list([21, 22])], [], state=state)
         self.assertEqual(post.calls, [])                  # 2024-03-01 is older than the bookmark: nothing to read
         self.assertEqual(output.count("companies"), 0)
@@ -410,19 +412,20 @@ class TestWithTheParentStream(unittest.TestCase):
         self.assertEqual(post.calls, [])
         self.assertEqual(output.count(STREAM), 0)
 
-    def test_an_interrupted_association_batch_resumes_from_the_smaller_offset(self):
-        for companies_offset, child_offset, expected in [(30, 25, "25"), (5, 12, "5"), (None, 10, "10")]:
-            with self.subTest(companies=companies_offset, child=child_offset):
+    def test_the_offset_of_the_child_never_replaces_the_listing_cursor_of_the_parent(self):
+        """A company id is not a proven listing cursor, so only the stored `after` of `companies` is used to resume."""
+        for companies_cursor, child_offset in [(30, 25), (5, 12), (None, 10)]:
+            with self.subTest(companies=companies_cursor, child=child_offset):
                 bookmarks = {STREAM: {"offset": {"offset": child_offset}}}
-                if companies_offset is not None:
-                    bookmarks["companies"] = {"offset": {"after": str(companies_offset)}}
+                if companies_cursor is not None:
+                    bookmarks["companies"] = {"offset": {"after": str(companies_cursor)}}
                 _, _, get, _ = self.run_companies([company_list([])], [], state={"bookmarks": bookmarks})
-                self.assertEqual(get.calls[0][1]["after"], expected)
+                self.assertEqual(get.calls[0][1].get("after"), None if companies_cursor is None else str(companies_cursor))
 
-    def test_an_interrupted_batch_overrides_a_company_offset_of_the_legacy_endpoint(self):
+    def test_an_offset_left_by_the_child_does_not_become_the_cursor_next_to_a_legacy_company_offset(self):
         bookmarks = {STREAM: {"offset": {"offset": 12}}, "companies": {"offset": {"offset": 5}}}
         _, _, get, _ = self.run_companies([company_list([])], [], state={"bookmarks": bookmarks})
-        self.assertEqual(get.calls[0][1]["after"], "12")
+        self.assertNotIn("after", get.calls[0][1])
 
     def test_without_an_interrupted_batch_the_parent_cursor_is_left_alone(self):
         state = {"bookmarks": {"companies": {"offset": {"after": "30"}}}}
@@ -432,6 +435,209 @@ class TestWithTheParentStream(unittest.TestCase):
     def test_a_failing_batch_stops_the_parent_and_keeps_the_offset_for_the_next_run(self):
         with self.assertRaises(RuntimeError):
             self.run_companies([company_list([21, 22])], [response([], status='PROCESSING')])
+
+    def sync_until_failure(self, listings, posts, state=None):
+        """Run `companies` with its child until it fails; return what was written and the last state persisted."""
+        entries = [companies_entry(), cbc_entry()]
+        get, post = ParentRouter(*listings), ParentPost(*posts)
+        with frozen_now(), fake_schemas(*entries), capture_singer() as output, fake_api(request=get, post=post):
+            with self.assertRaises(RuntimeError):
+                run_stream("companies", {} if state is None else state, *entries)
+        return output, output.states[-1], get
+
+    def pairs(self, output):
+        return [(r['company-id'], r['contact-id']) for r in output.of(STREAM)]
+
+    def test_the_associations_of_a_page_are_written_before_the_cursor_of_the_next_page_is_stored(self):
+        """
+        Regression: the pager stored the cursor of page 2 while the ids of page 1 were still buffered (fewer than
+        a batch of 250), so a failure on page 2 lost the associations of page 1 for good. The state of a resumed
+        sync then started at page 2.
+        """
+        page_one = company_list([1, 2, 3], after=4)
+        associations = response([row('1', ['101']), row('2', ['102']), row('3', ['103'])])
+        output, persisted, _ = self.sync_until_failure([page_one, RuntimeError("page 2 unavailable")], [associations])
+
+        self.assertEqual(self.pairs(output), [(1, 101), (2, 102), (3, 103)])
+        self.assertEqual(persisted["bookmarks"]["companies"]["offset"], {"after": "4"})
+
+        # the cursor is only persisted after the three companies and their three associations were written
+        stored_at = next(i for i, state in enumerate(output.states)
+                         if state["bookmarks"]["companies"].get("offset") == {"after": "4"})
+        records_before, states_seen = 0, 0
+        for event in output.events:
+            if event == "state":
+                if states_seen == stored_at:
+                    break
+                states_seen += 1
+            elif event == "record":
+                records_before += 1
+        self.assertEqual(records_before, 3 + 3)
+
+    def test_a_sync_resumed_after_a_failure_between_parent_pages_extracts_every_association_once(self):
+        page_one = company_list([1, 2, 3], after=4)
+        first, persisted, _ = self.sync_until_failure(
+            [page_one, RuntimeError("page 2 unavailable")],
+            [response([row('1', ['101']), row('2', ['102']), row('3', ['103'])])])
+
+        # resume from the state that was persisted when the first run died
+        _, second, get, _ = self.run_companies(
+            [company_list([4, 5])], [response([row('4', ['104']), row('5', ['105'])])], state=persisted)
+
+        self.assertEqual(get.calls[0][1]["after"], "4")                       # resumed at page 2, not at page 1
+        self.assertEqual(self.pairs(second), [(4, 104), (5, 105)])
+        extracted = self.pairs(first) + self.pairs(second)
+        self.assertEqual(sorted(extracted), [(1, 101), (2, 102), (3, 103), (4, 104), (5, 105)])   # none lost, none twice
+
+    def test_a_failure_while_the_associations_of_a_page_are_written_reads_that_page_again(self):
+        page_one = company_list([1, 2, 3], after=4)
+        # the association batch read of page 1 fails: the cursor of page 2 must not have been stored
+        output, persisted, _ = self.sync_until_failure([page_one], [response([], status='PROCESSING')])
+        self.assertNotIn("after", persisted["bookmarks"]["companies"].get("offset", {}))
+        self.assertEqual(self.pairs(output), [])
+
+        _, second, get, _ = self.run_companies(
+            [page_one, company_list([4])],
+            [response([row('1', ['101']), row('2', ['102']), row('3', ['103'])]), response([row('4', ['104'])])],
+            state=persisted)
+        self.assertNotIn("after", get.calls[0][1])                             # page 1 again: nothing is skipped
+        self.assertEqual(self.pairs(second), [(1, 101), (2, 102), (3, 103), (4, 104)])
+
+    def test_the_child_progress_marker_is_cleared_when_the_sync_completes(self):
+        state, _, _, _ = self.run_companies([company_list([1, 2], after=3), company_list([3])],
+                                            [response([row('1', ['101'])]), response([row('3', ['103'])])])
+        self.assertNotIn("offset", state["bookmarks"].get(STREAM, {}))
+        self.assertNotIn("offset", state["bookmarks"]["companies"])
+
+    # ---------------------------------------------------------------- failures while associations are written
+    def sync_with_a_failing_association_write(self, listings, posts, fail_at):
+        """
+        Like `sync_until_failure`, but the run dies while the `fail_at`-th association record is being written
+        (the record is not emitted). Returns what was written, the last persisted state and the listing calls.
+        """
+        entries = [companies_entry(), cbc_entry()]
+        get, post = ParentRouter(*listings), ParentPost(*posts)
+        written = {"associations": 0}
+        with frozen_now(), fake_schemas(*entries), capture_singer() as output, fake_api(request=get, post=post):
+            recorder = singer.write_record
+
+            def failing_write(stream, record, *args, **kwargs):
+                if stream == STREAM:
+                    written["associations"] += 1
+                    if written["associations"] == fail_at:
+                        raise RuntimeError("the target went away")
+                return recorder(stream, record, *args, **kwargs)
+
+            with patch("singer.write_record", side_effect=failing_write), self.assertRaises(RuntimeError):
+                run_stream("companies", {}, *entries)
+        return output, output.states[-1], get
+
+    @staticmethod
+    def by_primary_key(*outputs):
+        """Every record written, by primary key; a key written twice must carry the very same record."""
+        keys = {"companies": lambda r: r["id"], STREAM: lambda r: (r["company-id"], r["contact-id"])}
+        seen, repeated = {}, []
+        for output in outputs:
+            for stream, key in keys.items():
+                for record in output.of(stream):
+                    identity = (stream, key(record))
+                    if identity in seen:
+                        repeated.append(identity)
+                        assert seen[identity] == record, f"{identity} was written twice with different content"
+                    seen[identity] = record
+        return seen, repeated
+
+    def test_a_failure_partway_through_the_associations_of_the_first_page_reads_the_page_again(self):
+        page_one = company_list([1, 2, 3])
+        associations = response([row('1', ['101', '102']), row('2', ['103']), row('3', ['104'])])
+        first, persisted, _ = self.sync_with_a_failing_association_write([page_one], [associations], fail_at=2)
+
+        self.assertEqual(self.pairs(first), [(1, 101)])                          # died while writing (1, 102)
+        self.assertNotIn("after", persisted["bookmarks"]["companies"].get("offset", {}))
+        self.assertNotIn("offset", persisted["bookmarks"].get(STREAM, {}))     # the batch did not complete
+
+        _, second, get, _ = self.run_companies(
+            [company_list([1, 2, 3], after=4), company_list([4])],
+            [associations, response([row('4', ['105'])])], state=persisted)
+
+        self.assertNotIn("after", get.calls[0][1])                              # the first page again, from the start
+        expected = [(1, 101), (1, 102), (2, 103), (3, 104), (4, 105)]
+        self.assertEqual(sorted(self.pairs(second)), expected)                  # nothing skipped
+        seen, repeated = self.by_primary_key(first, second)
+        self.assertEqual(sorted(k for s, k in seen if s == STREAM), expected)
+        # at-least-once: only what was already written (and was re-read) is written again, keyed identically
+        self.assertEqual(sorted(repeated), [("companies", "1"), ("companies", "2"), ("companies", "3"), (STREAM, (1, 101))])
+
+    def test_a_failure_partway_through_the_associations_of_a_later_page_only_reads_that_page_again(self):
+        page_one = company_list([1, 2, 3], after=4)
+        page_two = company_list([4, 5])
+        posts = [response([row('1', ['101']), row('2', ['102']), row('3', ['103'])]),
+                 response([row('4', ['104']), row('5', ['105'])])]
+        first, persisted, _ = self.sync_with_a_failing_association_write([page_one, page_two], posts, fail_at=5)
+
+        self.assertEqual(self.pairs(first), [(1, 101), (2, 102), (3, 103), (4, 104)])
+        self.assertEqual(persisted["bookmarks"]["companies"]["offset"], {"after": "4"})   # page 2 not completed
+
+        _, second, get, _ = self.run_companies([page_two], [posts[1]], state=persisted)
+
+        self.assertEqual(get.calls[0][1]["after"], "4")                         # page 1 is not read again
+        self.assertEqual(self.pairs(second), [(4, 104), (5, 105)])
+        seen, repeated = self.by_primary_key(first, second)
+        self.assertEqual(sorted(k for s, k in seen if s == STREAM),
+                         [(1, 101), (2, 102), (3, 103), (4, 104), (5, 105)])    # nothing skipped
+        # only page 2 repeats: its companies were all written before the failure, one association was
+        self.assertEqual(sorted(repeated), [("companies", "4"), ("companies", "5"), (STREAM, (4, 104))])
+
+    # ---------------------------------------------------------------- state propagation
+    def test_parent_cursor_writes_and_child_progress_never_discard_each_other_or_the_bookmarks(self):
+        listings = [company_list([1, 2], after=3), company_list([3, 4], after=5), company_list([5])]
+        posts = [response([row('1', ['101'])]), response([row('3', ['103'])]), response([row('5', ['105'])])]
+        final, output, _, _ = self.run_companies(listings, posts)
+
+        def snapshot(state):
+            companies = state["bookmarks"].get("companies", {})
+            return companies.get("offset"), state["bookmarks"].get(STREAM, {}).get("offset"), companies.get("current_sync_start")
+
+        stored = [snapshot(state) for state in output.states]
+        # when the cursor of page N + 1 is stored, the child progress of page N is still there ...
+        self.assertIn(({"after": "3"}, {"offset": 2}, FRESH), stored)
+        self.assertIn(({"after": "5"}, {"offset": 4}, FRESH), stored)
+        # ... and the stamp of the sync start survives every cursor and child write until the end
+        self.assertTrue(all(current_sync_start == FRESH for _, _, current_sync_start in stored[:-1]))
+        # at the end both markers are gone and the bookmark was written
+        self.assertEqual(snapshot(final), (None, None, None))
+        self.assertEqual(final["bookmarks"]["companies"]["updatedAt"], "2024-03-01T00:00:00.000000Z")
+
+    def test_the_pager_and_the_child_work_on_the_same_state_object(self):
+        state = {"currently_syncing": "companies", "bookmarks": {"other": {"x": 1}}}
+        final, _, _, _ = self.run_companies([company_list([1], after=2), company_list([2])],
+                                            [response([row('1', ['101'])]), response([row('2', ['102'])])], state=state)
+        self.assertIs(final, state)
+        self.assertEqual(final["bookmarks"]["other"], {"x": 1})
+        self.assertEqual(final["currently_syncing"], "companies")
+
+    # ---------------------------------------------------------------- state written by the previous implementation
+    def test_state_of_the_previous_build_with_a_cursor_ahead_of_a_stale_child_offset(self):
+        """
+        6.0.0 before the fix could store the cursor of the next page while company ids were still unflushed.
+        Such a state resumes at the stored cursor: what was lost cannot be recovered from the state (see the
+        changelog), but the stale child offset is ignored, overwritten by the first batch and cleared at the end.
+        """
+        stale = {"bookmarks": {"companies": {"offset": {"after": "40"}, "current_sync_start": FRESH},
+                               STREAM: {"offset": {"offset": 25}}}}
+        final, output, get, _ = self.run_companies([company_list([41, 42])], [response([row('41', ['901'])])], state=stale)
+
+        self.assertEqual(get.calls[0][1]["after"], "40")                        # the cursor wins, not the child's 25
+        self.assertEqual(self.pairs(output), [(41, 901)])
+        self.assertIn({"offset": 42}, [s["bookmarks"].get(STREAM, {}).get("offset") for s in output.states])
+        self.assertNotIn("offset", final["bookmarks"].get(STREAM, {}))
+        self.assertNotIn("offset", final["bookmarks"]["companies"])
+
+    def test_state_of_the_previous_build_with_a_child_offset_and_no_parent_cursor_restarts_the_listing(self):
+        stale = {"bookmarks": {STREAM: {"offset": {"offset": 25}}}}
+        final, _, get, _ = self.run_companies([company_list([1])], [response([row('1', ['101'])])], state=stale)
+        self.assertNotIn("after", get.calls[0][1])
+        self.assertNotIn("offset", final["bookmarks"].get(STREAM, {}))
 
 
 if __name__ == "__main__":

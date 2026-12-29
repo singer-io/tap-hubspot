@@ -19,11 +19,11 @@ This tap:
   - [Deal Pipelines](https://developers.hubspot.com/docs/methods/deal-pipelines/get-all-deal-pipelines)
   - [Email Events](http://developers.hubspot.com/docs/methods/email/get_events)
   - [Engagements](https://developers.hubspot.com/docs/methods/engagements/get-all-engagements)
-  - [Forms](http://developers.hubspot.com/docs/methods/forms/v2/get_forms)
+  - [Forms](https://developers.hubspot.com/docs/api-reference/legacy/marketing/forms/get-forms)
   - [Form Submissions](https://developers.hubspot.com/docs/api-reference/legacy/forms-v1/submissions/get-form-integrations-v1-submissions-forms-form_guid)
   - [Keywords](http://developers.hubspot.com/docs/methods/keywords/get_keywords)
   - [Owners](https://developers.hubspot.com/docs/api/crm/owners)
-  - [Subscription Changes](http://developers.hubspot.com/docs/methods/email/get_subscriptions_timeline)
+  - [Subscription Changes](https://developers.hubspot.com/docs/api-reference/latest/events/retrieve-events/get-events)
   - [Workflows](http://developers.hubspot.com/docs/methods/workflows/v3/get_workflows)
   - [Tickets](https://developers.hubspot.com/docs/api/crm/tickets)
 - Outputs the schema for each resource

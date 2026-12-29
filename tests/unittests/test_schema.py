@@ -3,13 +3,12 @@ import unittest
 from unittest.mock import patch
 
 from tap_hubspot.client import Client
-from tap_hubspot.schema import (V3_PREFIXES, get_custom_schema, get_field_type_schema, get_metadata,
+from tap_hubspot.schema import (get_custom_schema, get_field_type_schema, get_metadata,
                                 load_schema, parse_custom_schema)
 from tap_hubspot.streams import STREAMS
 from helpers import api_response, make_config
 
 PROPERTIES_BASE = "https://api.hubapi.com/crm/properties/2026-09"
-NESTED = {"value", "timestamp", "source", "sourceId"}
 
 
 def prop(name, type_):
@@ -47,13 +46,15 @@ class TestGetCustomSchema(unittest.TestCase):
         get_custom_schema("deals", self.client)
         mock_request.assert_called_with(f"{PROPERTIES_BASE}/deals")
 
-    def test_companies_and_deals_keep_the_nested_value_timestamp_source_shape(self, mock_request):
-        mock_request.return_value = api_response({"results": [prop("name", "string"), prop("size", "number")]})
+    def test_companies_and_deals_properties_are_flat_typed_values(self, mock_request):
+        mock_request.return_value = api_response({"results": [prop("name", "string"), prop("size", "number"),
+                                                              prop("founded", "datetime")]})
         for entity in ("companies", "deals"):
             schema = get_custom_schema(entity, self.client)
-            self.assertEqual(set(schema), {"name", "size"})
-            self.assertEqual(set(schema["name"]["properties"]), NESTED)
-            self.assertEqual(schema["name"]["type"], ["null", "object"])
+            self.assertEqual(set(schema), {"name", "size", "founded"})
+            self.assertEqual(schema["name"], {"type": ["null", "string"]})
+            self.assertEqual(schema["size"], {"type": ["null", "number", "string"]})
+            self.assertEqual(schema["founded"], {"type": ["null", "string"], "format": "date-time"})
 
     def test_contacts_and_tickets_are_flat(self, mock_request):
         mock_request.return_value = api_response({"results": [prop("email", "string")]})
@@ -84,23 +85,44 @@ class TestLoadSchema(unittest.TestCase):
 
     def test_companies_schema(self, mock_request):
         mock_request.return_value = api_response({"results": [prop("domain", "string")]})
-        schema = load_schema("companies", self.client)
-        self.assertIn("property_domain", schema["properties"])
-        self.assertIn("domain", schema["properties"]["properties"]["properties"])
-        self.assertIn("properties_versions", schema["properties"])
-        self.assertIn("companyId", schema["properties"])
-        self.assertIn("portalId", schema["properties"])
+        schema = load_schema("companies", self.client)["properties"]
+        self.assertEqual(["id", "createdAt", "updatedAt", "archived", "archivedAt", "url"],
+                         [name for name in schema if name not in ("properties", "propertiesWithHistory")])
+        self.assertEqual(schema["properties"]["properties"], {"domain": {"type": ["null", "string"]}})
+        history = schema["propertiesWithHistory"]["properties"]["domain"]
+        self.assertEqual(history["type"], ["null", "array"])
+        self.assertEqual(set(history["items"]["properties"]),
+                         {"value", "timestamp", "sourceType", "sourceId", "sourceLabel", "updatedByUserId"})
+        for legacy in ("companyId", "portalId", "isDeleted", "property_domain", "properties_versions"):
+            self.assertNotIn(legacy, schema)
 
-    def test_deals_schema_adds_the_v3_fields_from_a_second_properties_call(self, mock_request):
+    def test_deals_properties_are_requested_once_and_keep_the_hs_v2_stage_fields(self, mock_request):
         mock_request.return_value = api_response({"results": [
-            prop("dealname", "string"), prop("hs_v2_date_entered_stage", "datetime"), prop("hs_v2_other", "string")]})
-        schema = load_schema("deals", self.client)
-        self.assertEqual([c.args[0] for c in mock_request.call_args_list], [f"{PROPERTIES_BASE}/deals"] * 2)
-        self.assertIn("property_dealname", schema["properties"])
-        self.assertIn("property_hs_v2_date_entered_stage", schema["properties"])
-        self.assertIn("dealId", schema["properties"])
-        self.assertIn("isDeleted", schema["properties"])
-        self.assertTrue(V3_PREFIXES)
+            prop("dealname", "string"), prop("hs_v2_date_entered_stage", "datetime"),
+            prop("hs_v2_date_exited_stage", "datetime"), prop("hs_v2_latest_time_in_stage", "datetime"),
+            prop("hs_v2_other", "string")]})
+        schema = load_schema("deals", self.client)["properties"]
+        self.assertEqual([c.args[0] for c in mock_request.call_args_list], [f"{PROPERTIES_BASE}/deals"])
+        for name in ("dealname", "hs_v2_date_entered_stage", "hs_v2_date_exited_stage", "hs_v2_latest_time_in_stage",
+                     "hs_v2_other"):
+            self.assertIn(name, schema["properties"]["properties"])
+            self.assertIn(name, schema["propertiesWithHistory"]["properties"])
+        self.assertEqual(schema["properties"]["properties"]["hs_v2_date_entered_stage"],
+                         {"type": ["null", "string"], "format": "date-time"})
+        self.assertIn("id", schema)
+
+    def test_deals_schema_keeps_the_nested_associations_with_their_paging(self, mock_request):
+        mock_request.return_value = api_response({"results": [prop("dealname", "string")]})
+        associations = load_schema("deals", self.client)["properties"]["associations"]["properties"]
+        self.assertEqual(set(associations), {"contacts", "companies", "deals"})
+        for collection in associations.values():
+            self.assertEqual(set(collection["properties"]), {"results", "paging"})
+            self.assertEqual(set(collection["properties"]["results"]["items"]["properties"]),
+                             {"id", "type", "associationTypes"})
+            self.assertEqual(set(collection["properties"]["paging"]["properties"]["next"]["properties"]),
+                             {"after", "link"})
+        for legacy in ("associatedVids", "associatedCompanyIds", "associatedDealIds", "dealId", "isDeleted"):
+            self.assertNotIn(legacy, load_schema("deals", self.client)["properties"])
 
     def test_contacts_and_tickets_have_no_versions_field(self, mock_request):
         mock_request.return_value = api_response({"results": [prop("email", "string")]})

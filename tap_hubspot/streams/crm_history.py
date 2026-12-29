@@ -1,11 +1,8 @@
 # pylint: disable=line-too-long
 """
-Reading of CRM objects (companies, deals) from HubSpot's date-versioned objects API.
+Read companies and deals using HubSpot's date-versioned Objects API.
 
-The legacy v1/v2 endpoints returned every property as `{value, timestamp, source, sourceId, versions}`.
-The objects API returns flat values, so the records are rebuilt in that shape from two calls:
- - a cursor-paged list (`GET`, up to 100 records) used to find the records that changed, and
- - a batch read (`POST`, up to 50 ids because history is requested) that returns the properties with their history.
+List requests identify changed records, batch reads retrieve their properties and property history.
 """
 import singer
 from singer import metrics
@@ -22,78 +19,35 @@ IGNORED_BATCH_ERRORS = {'OBJECT_NOT_FOUND'}
 UNFINISHED_BATCH_STATUSES = {'PENDING', 'PROCESSING', 'CANCELED'}
 
 
-def to_epoch_millis(value):
-    """ISO 8601 timestamp to the epoch milliseconds the legacy endpoints returned."""
-    return int(round(utils.strptime_with_tz(value).timestamp() * 1000))
+def reported_errors(error):
+    """Return the number of records represented by an error entry."""
+    context = error.get('context') if isinstance(error, dict) else None
+    ids = context.get('ids') if isinstance(context, dict) else None
+    return max(1, len(ids)) if isinstance(ids, list) else 1
 
 
-def legacy_property(value, history, latest_only=False):
-    """
-    Rebuild the legacy `{value, timestamp, source, sourceId, versions}` object of one property.
-    `history` is the property's `propertiesWithHistory` list (`sourceType` is what the legacy API called
-    `source`); the newest entry gives the timestamp and the source of the current value. `sourceVid` has
-    no equivalent in the objects API, so it is never populated. A property without history keeps its value only.
-    """
-    entries = sorted((entry for entry in history or [] if entry.get('timestamp')),
-                     key=lambda entry: utils.strptime_with_tz(entry['timestamp']), reverse=True)
-    if not entries:
-        return {'value': value}
-
-    versions = [{'value': entry.get('value'), 'timestamp': to_epoch_millis(entry['timestamp']),
-                 'source': entry.get('sourceType'), 'sourceId': entry.get('sourceId')} for entry in entries]
-    newest = versions[0]
-    return {'value': newest['value'] if value is None else value,
-            'timestamp': newest['timestamp'],
-            'source': newest['source'],
-            'sourceId': newest['sourceId'],
-            'versions': versions[:1] if latest_only else versions}
-
-
-def to_legacy_record(obj, id_key, latest_only=False, value_only=lambda name: False):
-    """
-    A legacy-shaped record from an objects API result. `portalId` is not part of the objects API and stays
-    null; `isDeleted` is the object's `archived` flag. Properties for which `value_only(name)` is true are
-    reduced to their value (the shape the tap has always given the calculated `hs_v2_*` deal properties).
-    """
-    flat = obj.get('properties') or {}
-    history = obj.get('propertiesWithHistory') or {}
-    properties = {}
-    for name in list(flat) + [name for name in history if name not in flat]:
-        value = flat.get(name)
-        entries = history.get(name)
-        if value is None and not entries:
-            continue
-        properties[name] = {'value': value} if value_only(name) else legacy_property(value, entries, latest_only)
-    return {'portalId': None, id_key: int(obj['id']), 'isDeleted': bool(obj.get('archived')), 'properties': properties}
-
-
-class CrmHistoryStream(BaseStream):  # pylint: disable=abstract-method  # `sync` is implemented by the concrete streams
-    """Base of the streams read with `iter_pages` and `read_objects` (companies, deals)."""
+class CrmHistoryStream(BaseStream):  # pylint: disable=abstract-method
+    """Base stream for reading CRM objects and property history."""
 
     batch_endpoint = None
 
     def property_names(self):
-        """
-        Every property of the schema, as the legacy endpoints returned them whatever was selected (the
-        transformer then keeps the selected fields only). They are sent in the request body, so their
-        number is not limited by the length of a URL.
-        """
-        schema = self.catalog['schema']['properties']
-        names = {field[len('property_'):] for field in schema if field.startswith('property_')}
-        names |= set(schema.get('properties', {}).get('properties', {}))
-        return sorted(names)
+        """Return all schema property names for the batch request."""
+        return sorted(self.catalog['schema']['properties'].get('properties', {}).get('properties', {}))
+
+    def is_wanted(self, field):
+        """Check whether a top-level field is selected."""
+        return self.metadata.get(('properties', field), {}).get('selected') is not False
 
     @staticmethod
     def modified_time(row):
-        """`hs_lastmodifieddate`, or `createdate` when there is none, of a listed record (None: always sync it)."""
-        properties = row.get('properties') or {}
-        value = properties.get('hs_lastmodifieddate') or properties.get('createdate')
+        """Return a record's updatedAt timestamp, if available."""
+        value = row.get('updatedAt')
         return utils.strptime_with_tz(value) if value else None
 
     def changed_ids(self, page, start, max_bk_value):
         """
-        The ids of the listed records modified since `start` (or without any timestamp), and the newest
-        modification time seen so far.
+        Return changed record IDs and the latest modification timestamp.
         """
         ids = []
         for row in page:
@@ -105,10 +59,7 @@ class CrmHistoryStream(BaseStream):  # pylint: disable=abstract-method  # `sync`
         return ids, max_bk_value
 
     def iter_pages(self, state, url, params):
-        """
-        Yield the results of every page of a cursor-paged listing. The cursor of the next page is kept in the
-        state (`offset.after`) once the current page has been consumed, so that an interrupted sync resumes there.
-        """
+        """Yield listing pages and checkpoint the next cursor after each page."""
         stream_id = self.tap_stream_id
         saved_cursor = singer.get_offset(state, stream_id, {}).get('after')
         if saved_cursor:
@@ -127,6 +78,7 @@ class CrmHistoryStream(BaseStream):  # pylint: disable=abstract-method  # `sync`
                 if not cursor:
                     break
                 params['after'] = cursor
+                # Persist the next page cursor
                 state = singer.clear_offset(state, stream_id)
                 state = singer.set_offset(state, stream_id, 'after', cursor)
                 singer.write_state(state)
@@ -134,41 +86,81 @@ class CrmHistoryStream(BaseStream):  # pylint: disable=abstract-method  # `sync`
         state = singer.clear_offset(state, stream_id)
         singer.write_state(state)
 
-    def check_batch_response(self, response):
+    def check_batch_response(self, response, tolerated=frozenset(IGNORED_BATCH_ERRORS), label=None):
         """
-        Fail on anything but a complete batch whose only errors are objects that no longer exist, so that
-        records are not silently dropped.
+        Validate batch completeness and reject unexpected errors.
+        Only tolerated errors, such as deleted objects, are skipped.
         """
         stream_id = self.tap_stream_id
-        if response.get('status') in UNFINISHED_BATCH_STATUSES:
-            raise RuntimeError(f"{stream_id} batch read did not complete: {response['status']}")
+        label = label or f"{stream_id} batch read"
+        if not isinstance(response, dict):
+            raise RuntimeError(
+                f"Unexpected API response: {type(response).__name__} instead of an object"
+            )
 
-        errors = response.get('errors') or []
+        if response.get('status') in UNFINISHED_BATCH_STATUSES:
+            raise RuntimeError(f"{label} did not complete: {response['status']}")
+
+        errors = [] if response.get('errors') is None else response['errors']
+        if not isinstance(errors, list):
+            raise RuntimeError(
+                f"{label} returned malformed errors: a {type(errors).__name__} instead of a list"
+            )
+
         categories = [error.get('category') if isinstance(error, dict) else None for error in errors]
-        unexpected = sorted({str(category) for category in categories
-                             if category not in IGNORED_BATCH_ERRORS})
-        # Only counts and categories are reported, since error contexts can hold record ids
-        if unexpected or (response.get('numErrors') and not errors):
-            raise RuntimeError(f"{stream_id} batch read returned partial errors: "
-                               f"{response.get('numErrors') or len(errors)} error(s), "
-                               f"unexpected categories: {unexpected or 'unknown'}")
-        if response.get('results') is None and not errors:
+        unexpected = sorted({str(category) for category in categories if category not in tolerated})
+
+        num_errors = response.get('numErrors')
+        invalid_num_errors = (
+            isinstance(num_errors, bool) or
+            not isinstance(num_errors, int) or
+            num_errors < 0
+        )
+        if num_errors is not None and invalid_num_errors:
+            raise RuntimeError(
+                f"{label} returned a malformed numErrors: {type(num_errors).__name__}"
+            )
+
+        # Error counts may represent individual errors or affected records.
+        reported = sum(reported_errors(error) for error in errors)
+        if unexpected or (num_errors or 0) > reported:
+            raise RuntimeError(
+                f"{label} returned partial errors: "
+                f"{max(num_errors or 0, len(errors))} error(s) announced, {len(errors)} detailed, "
+                f"unexpected categories: {unexpected or 'unknown'}"
+            )
+
+        if not errors and response.get('results') is None:
             raise RuntimeError(f"Unexpected API response: results not in {response.keys()}")
+
+        if response.get('results') is not None and not isinstance(response['results'], list):
+            raise RuntimeError(
+                f"Unexpected API response: results is a {type(response['results']).__name__}"
+            )
         if errors:
-            LOGGER.info("%s: %d record(s) were deleted before they could be read",
-                        stream_id, len(errors))
+            LOGGER.info("%s: %d record(s) were deleted before they could be read", stream_id, len(errors))
+
+    def history_names(self, property_names):
+        """Return selected properties whose history should be retrieved."""
+        if not self.is_wanted('propertiesWithHistory'):
+            return []
+        return [name for name in property_names
+                if self.metadata.get(('properties', 'propertiesWithHistory', 'properties', name), {})
+                .get('selected') is not False]
 
     def read_objects(self, ids, property_names):
         """
-        Read the objects with their property history, in the order of `ids`. Objects deleted since the
-        listing (OBJECT_NOT_FOUND) are skipped.
+        Read objects in batches, including selected property history.
+        Skip objects deleted after the listing request.
         """
         url = get_url(self.batch_endpoint)
+        history = self.history_names(property_names)
         objects = {}
         for start in range(0, len(ids), BATCH_SIZE):
             body = {'inputs': [{'id': str(object_id)} for object_id in ids[start:start + BATCH_SIZE]],
-                    'properties': property_names,
-                    'propertiesWithHistory': property_names}
+                    'properties': property_names}
+            if history:
+                body['propertiesWithHistory'] = history
             response = self.client.post_search_endpoint(url, body).json()
             self.check_batch_response(response)
             objects.update({str(obj['id']): obj for obj in response.get('results') or []})

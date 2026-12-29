@@ -176,11 +176,41 @@ class TestDiscoveryEndToEnd(unittest.TestCase):
 
     def test_dynamic_property_schemas(self):
         _, catalog = self.discover()
-        for stream_id in ("contacts", "companies", "deals", "tickets"):
+        for stream_id in ("contacts", "tickets"):
             self.assertIn("property_firstname", catalog[stream_id]["schema"]["properties"])
-        companies = catalog["companies"]["schema"]["properties"]["property_firstname"]
-        self.assertEqual(set(companies["properties"]), {"value", "timestamp", "source", "sourceId"})
         self.assertEqual(catalog["contacts"]["schema"]["properties"]["property_firstname"], {"type": ["null", "string"]})
+
+    def test_deals_properties_are_requested_once_for_the_deals_schema(self):
+        api, _ = self.discover()
+        self.assertEqual(api.urls.count(get_url("deals_properties")), 1)
+
+    def test_the_deals_entry(self):
+        _, catalog = self.discover()
+        entry = catalog["deals"]
+        mdata = {tuple(m["breadcrumb"]): m["metadata"] for m in entry["metadata"]}
+        self.assertEqual(mdata[()]["table-key-properties"], ["id"])
+        self.assertEqual(mdata[()]["forced-replication-method"], "INCREMENTAL")
+        self.assertEqual(mdata[()]["valid-replication-keys"], ["updatedAt"])
+        self.assertEqual(mdata[("properties", "id")]["inclusion"], "automatic")
+        self.assertEqual(mdata[("properties", "updatedAt")]["inclusion"], "automatic")
+        self.assertEqual(mdata[("properties", "associations")]["inclusion"], "available")
+        self.assertEqual(set(entry["schema"]["properties"]["associations"]["properties"]),
+                         {"contacts", "companies", "deals"})
+        self.assertIn("firstname", entry["schema"]["properties"]["propertiesWithHistory"]["properties"])
+
+        # companies and deals are emitted as the objects API returns them: flat `properties` and, next to them,
+        # `propertiesWithHistory` keyed by property name; no lifted `property_*` fields
+        for stream_id in ("companies", "deals"):
+            properties = catalog[stream_id]["schema"]["properties"]
+            self.assertEqual(properties["properties"]["properties"]["firstname"], {"type": ["null", "string"]})
+            self.assertEqual(properties["propertiesWithHistory"]["properties"]["firstname"]["type"], ["null", "array"])
+            self.assertFalse([name for name in properties if name.startswith("property_")])
+            self.assertNotIn("properties_versions", properties)
+            self.assertIn("id", properties)
+
+        automatic = {tuple(m["breadcrumb"]): m["metadata"].get("inclusion") for m in catalog["companies"]["metadata"]}
+        self.assertEqual(automatic[("properties", "id")], "automatic")
+        self.assertEqual(automatic[("properties", "updatedAt")], "automatic")
 
     def test_child_streams_name_their_parent(self):
         _, catalog = self.discover()

@@ -23,6 +23,22 @@ class TestStateHelpers(unittest.TestCase):
         self.assertEqual(singer.get_bookmark(state, "contacts", "updatedAt"), "2024-01-01T00:00:00.000000Z")
         self.assertEqual(singer.get_bookmark(state, "contacts", "missing", "default"), "default")
 
+    def test_offset_and_bookmark_helpers_update_the_given_state_in_place(self):
+        """
+        The streams hand their state to helpers that return it; they rely on the caller's dict being the
+        one updated (singer-python 6.9.0), e.g. `CrmHistoryStream.iter_pages` clearing the offsets.
+        """
+        state = {}
+        for result in (singer.set_offset(state, "deals", "after", "5"),
+                       singer.write_bookmark(state, "deals", "updatedAt", "2024-01-01T00:00:00.000000Z")):
+            self.assertIs(result, state)
+        self.assertEqual(state, {"bookmarks": {"deals": {"offset": {"after": "5"},
+                                                         "updatedAt": "2024-01-01T00:00:00.000000Z"}}})
+        self.assertIs(singer.clear_offset(state, "deals"), state)
+        self.assertNotIn("offset", state["bookmarks"]["deals"])
+        self.assertIs(singer.clear_bookmark(state, "deals", "updatedAt"), state)
+        self.assertEqual(state, {"bookmarks": {"deals": {}}})
+
     def test_offsets_are_nested_under_the_stream_bookmark_and_cleared_by_removing_the_key(self):
         state = singer.set_offset({}, "companies", "offset", 42)
         self.assertEqual(state, {"bookmarks": {"companies": {"offset": {"offset": 42}}}})

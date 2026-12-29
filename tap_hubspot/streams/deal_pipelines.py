@@ -29,21 +29,46 @@ class DealPipelines(BaseStream):
 
         LOGGER.info("sync_deal_pipelines from %s", start)
 
-        # To handle records updated between start of the table sync and the end,
-        # store the current sync start in the state and not move the bookmark past this value.
+        # Prevent the bookmark from advancing beyond this sync's start time.
         sync_start_time = utils.now()
         data = self.client.request(get_url('deal_pipelines')).json()
         time_extracted = utils.now()
 
+        # The endpoint returns all pipelines without pagination.
+        if not isinstance(data, dict) or not isinstance(data.get('results'), list):
+            response_type = (
+                list(data) if isinstance(data, dict)
+                else type(data).__name__
+            )
+            raise RuntimeError(
+                f"Unexpected API response: results not in {response_type}"
+            )
+
+        if ((data.get('paging') or {}).get('next') or {}).get('after'):
+            raise RuntimeError(
+                "Unexpected API response: the deal pipelines endpoint returned a next page"
+            )
+
+        without_update_time = 0
         with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
             for row in data['results']:
                 record = bumble_bee.transform(lift_properties_and_versions(row), schema, mdata)
-                modified_time = utils.strptime_to_utc(row[bookmark_key])
-                if modified_time >= start_dt:
+                # Write records without updatedAt, but don't use them to advance the bookmark.
+                modified_time = utils.strptime_to_utc(row[bookmark_key]) if row.get(bookmark_key) else None
+                if modified_time is None:
+                    without_update_time += 1
+                if modified_time is None or modified_time >= start_dt:
                     singer.write_record("deal_pipelines", record, self.stream_alias, time_extracted=time_extracted)
-                if modified_time >= max_bk_value:
+                if modified_time and modified_time >= max_bk_value:
                     max_bk_value = modified_time
-        # Don't bookmark past the start of this sync to account for updated records during the sync.
+
+        if without_update_time:
+            LOGGER.warning(
+                "deal_pipelines: %d pipeline(s) without updatedAt were written without a bookmark",
+                without_update_time
+            )
+
+        # Keep the bookmark within the current sync window.
         new_bookmark = min(max_bk_value, sync_start_time)
         state = singer.write_bookmark(state, 'deal_pipelines', bookmark_key, utils.strftime(new_bookmark))
         singer.write_state(state)

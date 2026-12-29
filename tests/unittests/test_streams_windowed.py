@@ -1,4 +1,4 @@
-"""email_events and subscription_changes: v1 endpoints read in time windows, each paged with offset / hasMore."""
+"""email_events: a v1 endpoint read in time windows, each paged with offset / hasMore."""
 import datetime
 import unittest
 
@@ -18,22 +18,8 @@ def events_entry():
                                           "type": STRING}, replication_key="startTimestamp")
 
 
-def subscriptions_entry():
-    return catalog_entry("subscription_changes", {"timestamp": {"type": ["null", "string"], "format": "date-time"},
-                                                  "portalId": {"type": ["null", "integer"]}, "recipient": STRING},
-                         key_properties=("timestamp", "portalId", "recipient"), replication_key="startTimestamp")
-
-
 def events(*ids, has_more=False, offset=None):
     body = {"events": [{"id": i, "created": ms(2024, 5, 31), "type": "SENT"} for i in ids], "hasMore": has_more}
-    if offset is not None:
-        body["offset"] = offset
-    return body
-
-
-def changes(*recipients, has_more=False, offset=None):
-    body = {"timeline": [{"timestamp": ms(2024, 5, 31), "portalId": 1, "recipient": r} for r in recipients],
-            "hasMore": has_more}
     if offset is not None:
         body["offset"] = offset
     return body
@@ -110,41 +96,6 @@ class TestEmailEvents(WindowedCase):
             run_stream("email_events", {}, entry, config=make_config(email_chunk_size=10 ** 13))
         self.assertEqual(output.schemas, [("email_events", ["id"], ["startTimestamp"], "evts")])
         self.assertEqual(output.count("evts"), 1)
-
-
-class TestSubscriptionChanges(WindowedCase):
-
-    def run_changes(self, *pages, **kwargs):
-        return self.run_stream_("subscription_changes", subscriptions_entry(), *pages, **kwargs)
-
-    def test_requests_the_timeline_endpoint_with_its_own_chunk_size(self):
-        _, output, script = self.run_changes(changes("a@example.com", "b@example.com"),
-                                             config=make_config(subscription_chunk_size=10 ** 13, email_chunk_size=1))
-        self.assertEqual(script.urls, [get_url("subscription_changes")])
-        self.assertEqual(len(script.params), 1)             # the email chunk size is not used
-        self.assertEqual([r["recipient"] for r in output.of("subscription_changes")], ["a@example.com", "b@example.com"])
-
-    def test_windows_and_paging(self):
-        _, output, script = self.run_changes(
-            changes("a", has_more=True, offset="o1"), changes("b"), changes("c"),
-            config=make_config(subscription_chunk_size=DAY, start_date="2024-05-31T00:00:00Z"))
-        self.assertEqual([(p["startTimestamp"], p.get("offset")) for p in script.params],
-                         [(ms(2024, 5, 31), None), (ms(2024, 5, 31), "o1"), (ms(2024, 6, 1), None)])
-        self.assertEqual(output.count("subscription_changes"), 3)
-
-    def test_composite_key_and_schema_message(self):
-        _, output, _ = self.run_changes(changes("a"), config=make_config(subscription_chunk_size=10 ** 13))
-        self.assertEqual(output.schemas, [("subscription_changes", ["timestamp", "portalId", "recipient"], ["startTimestamp"], None)])
-
-    def test_unexpected_response_raises(self):
-        with self.assertRaises(RuntimeError) as ctx:
-            self.run_changes({"events": []}, config=make_config(subscription_chunk_size=10 ** 13))
-        self.assertIn("timeline not in", str(ctx.exception))
-
-    def test_resume_offset(self):
-        state = {"bookmarks": {"subscription_changes": {"startTimestamp": "2024-05-31T00:00:00.000000Z", "offset": {"offset": 7}}}}
-        _, _, script = self.run_changes(changes("a"), changes(), state=state, config=make_config(subscription_chunk_size=DAY))
-        self.assertEqual(script.params[0]["offset"], 7)
 
 
 if __name__ == "__main__":

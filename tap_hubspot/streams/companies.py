@@ -7,32 +7,30 @@ from singer import utils
 from tap_hubspot.client import LOGGER, get_url
 from tap_hubspot.streams.abstracts import (
     get_current_sync_start,
-    lift_properties_and_versions,
     write_current_sync_start
 )
 from tap_hubspot.streams.contacts_by_company import CONTACTS_BY_COMPANY
-from tap_hubspot.streams.crm_history import CrmHistoryStream, to_legacy_record
+from tap_hubspot.streams.crm_history import CrmHistoryStream
 
-# companies_recent only supports 10,000 results. If there are more than this,
-# we'll need to use the companies_all endpoint
-def use_recent_companies_endpoint(response):
-    return response["total"] < 10000
 
-# Listing only reads the properties needed to find the companies that changed; they are then read in full
-# with their history by `Companies.read_objects`.
+# Listing only finds the companies that changed (`id` and `updatedAt`); they are then read in full with their
+# property history by `Companies.read_objects`.
 default_company_params = {
-    'limit': 100, 'properties': "createdate,hs_lastmodifieddate"
+    'limit': 100
 }
 
 # Number of company ids handed to `contacts_by_company` at once
 CONTACTS_BY_COMPANY_BATCH_SIZE = 250
 
+# The bookmark key of the releases that read the companies from the v2 endpoints (`hs_lastmodifieddate` property)
+PREVIOUS_BOOKMARK_KEY = 'property_hs_lastmodifieddate'
+
 
 class Companies(CrmHistoryStream):
     tap_stream_id = "companies"
-    key_properties = ["companyId"]
+    key_properties = ["id"]
     replication_method = "INCREMENTAL"
-    replication_keys = ["property_hs_lastmodifieddate"]
+    replication_keys = ["updatedAt"]
     children = [CONTACTS_BY_COMPANY]
     batch_endpoint = "companies_batch_read"
 
@@ -40,10 +38,11 @@ class Companies(CrmHistoryStream):
     def sync(self, state, parent_obj=None):  # pylint: disable=too-many-statements
         mdata = self.metadata
         bumble_bee = Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING)
-        bookmark_key = 'property_hs_lastmodifieddate'
-        bookmark_field_in_record = 'hs_lastmodifieddate'
+        bookmark_key = 'updatedAt'
 
-        start = utils.strptime_to_utc(self.get_start(state, bookmark_key, older_bookmark_key=bookmark_field_in_record))
+        # An existing connection keeps its position: the bookmark of the previous replication key is used until
+        # this stream has written its own.
+        start = utils.strptime_to_utc(self.get_start(state, bookmark_key, older_bookmark_key=PREVIOUS_BOOKMARK_KEY))
         LOGGER.info("sync_companies from %s", start)
         schema = self.load_schema()
         self.write_schema(schema)
@@ -65,47 +64,44 @@ class Companies(CrmHistoryStream):
         if contacts_by_company:
             contacts_by_company.write_schema()
 
-            # This code handles the interrutped sync. When sync is interrupted,
-            # last batch of `contacts_by_company` extraction may get interrupted.
-            # So before ressuming, we should check between `companies` and `contacts_by_company`
-            # whose offset is lagging behind and set that as an offset value for `companies`.
-            # Both are company ids: the listing cursor of the objects API is the id of the next company.
-            # Note, few of the records may get duplicated.
-            if singer.get_offset(state, 'contacts_by_company', {}).get('offset'):
-                companies_offset = singer.get_offset(state, 'companies', {}).get('after')
-                contacts_by_company_offset = singer.get_offset(state, 'contacts_by_company').get('offset')
-                if companies_offset and str(companies_offset).isdigit():
-                    offset = min(int(companies_offset), contacts_by_company_offset)
-                else:
-                    offset = contacts_by_company_offset
+            # Resuming an interrupted sync only needs the listing cursor of `companies`: the associations of
+            # every company of a page are written before the cursor of the next page is stored (see below), so
+            # nothing before the stored cursor is missing. The offset of `contacts_by_company` is only a progress
+            # marker and is not used as a listing cursor (the API does not guarantee that a company id can be one).
+            # If the sync stopped within a page, that page is read again, so a few records may get duplicated.
 
-                state = singer.set_offset(state, 'companies', 'after', str(offset))
-                singer.write_state(state)
-
-        # This list collects the recently modified company ids to extract `contacts_by_company` records in batch
-        company_ids = []
         # The pager writes the cursor into the params it is given, so never hand it the shared module-level dict
         params = dict(default_company_params)
+        # This list collects the recently modified company ids to extract `contacts_by_company` records in batch
+        company_ids = []
         with bumble_bee:
             for page in self.iter_pages(state, url, params):
                 modified_ids, max_bk_value = self.changed_ids(page, start, max_bk_value)
 
                 for company in self.read_objects(modified_ids, property_names):
-                    record = to_legacy_record(company, 'companyId')
-                    record = bumble_bee.transform(lift_properties_and_versions(record), schema, mdata)
+                    record = bumble_bee.transform(company, schema, mdata)
                     singer.write_record("companies", record, self.stream_alias, time_extracted=utils.now())
 
                 if contacts_by_company:
-                    # Collect the recently modified company ids and, once a batch is complete, extract
-                    # the `contacts_by_company` for the company ids collected
                     company_ids += modified_ids
+
                     while len(company_ids) >= CONTACTS_BY_COMPANY_BATCH_SIZE:
-                        state = contacts_by_company.sync_batch(state, company_ids[:CONTACTS_BY_COMPANY_BATCH_SIZE], mdata)
+                        state = contacts_by_company.sync_batch(
+                            state,
+                            company_ids[:CONTACTS_BY_COMPANY_BATCH_SIZE],
+                            mdata
+                        )
                         company_ids = company_ids[CONTACTS_BY_COMPANY_BATCH_SIZE:]
 
-        # Extract the records for last remaining company ids
+                    # Flush remaining IDs before iter_pages advances the parent cursor.
+                    if company_ids:
+                        state = contacts_by_company.sync_batch(
+                            state, company_ids, mdata
+                        )
+                        company_ids = []
+
         if contacts_by_company:
-            state = contacts_by_company.sync_batch(state, company_ids, mdata)
+            # Every batch is complete: the progress marker of `contacts_by_company` is no longer needed
             state = singer.clear_offset(state, "contacts_by_company")
 
         # Don't bookmark past the start of this sync to account for updated records during the sync.

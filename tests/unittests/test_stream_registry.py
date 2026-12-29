@@ -7,14 +7,14 @@ from tap_hubspot.streams.custom_objects import CustomObject, make_custom_object_
 
 # (key properties, replication keys, replication method, parent)
 CONTRACT = {
-    "subscription_changes": (["timestamp", "portalId", "recipient"], ["startTimestamp"], "INCREMENTAL", None),
+    "subscription_changes": (["id"], ["occurredAt"], "INCREMENTAL", None),
     "email_events": (["id"], ["startTimestamp"], "INCREMENTAL", None),
     "contacts": (["id"], ["updatedAt"], "INCREMENTAL", None),
-    "deals": (["dealId"], ["property_hs_lastmodifieddate"], "INCREMENTAL", None),
-    "companies": (["companyId"], ["property_hs_lastmodifieddate"], "INCREMENTAL", None),
+    "deals": (["id"], ["updatedAt"], "INCREMENTAL", None),
+    "companies": (["id"], ["updatedAt"], "INCREMENTAL", None),
     "tickets": (["id"], ["updatedAt"], "INCREMENTAL", None),
     "owners": (["id"], ["updatedAt"], "INCREMENTAL", None),
-    "forms": (["guid"], ["updatedAt"], "INCREMENTAL", None),
+    "forms": (["id"], ["updatedAt"], "INCREMENTAL", None),
     "form_submissions": (["conversionId"], ["submittedAt"], "INCREMENTAL", "forms"),
     "workflows": (["id"], ["updatedAt"], "INCREMENTAL", None),
     "contact_lists": (["listId"], ["updatedAt"], "INCREMENTAL", None),

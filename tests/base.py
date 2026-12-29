@@ -145,7 +145,7 @@ class HubspotBaseTest(BaseCase):
                 self.OBEYS_START_DATE: True
             },
             "forms": {
-                self.PRIMARY_KEYS: {"guid"},
+                self.PRIMARY_KEYS: {"id"},
                 self.REPLICATION_METHOD: self.INCREMENTAL,
                 self.REPLICATION_KEYS: {"updatedAt"},
                 self.OBEYS_START_DATE: True
@@ -164,10 +164,10 @@ class HubspotBaseTest(BaseCase):
                 self.OBEYS_START_DATE: True  # TODO is this a BUG?
             },
             "subscription_changes": {
-                self.PRIMARY_KEYS: {"timestamp", "portalId", "recipient"},
+                self.PRIMARY_KEYS: {"id"},
                 self.REPLICATION_METHOD: self.INCREMENTAL,
-                self.REPLICATION_KEYS: {"startTimestamp"},
-                self.EXPECTED_PAGE_SIZE: 1000,
+                self.REPLICATION_KEYS: {"occurredAt"},
+                self.EXPECTED_PAGE_SIZE: 100,
                 self.OBEYS_START_DATE: True
             },
             "workflows": {

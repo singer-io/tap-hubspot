@@ -604,25 +604,32 @@ class TestClient():
 
     def _get_forms_by_pk(self, form_id):
         """
-        Get a specific forms record using the 'form_guid'.
-        :params form_id: the 'form_guid' value
+        Get a specific forms record using the form 'id' (v3 Forms API, GET /marketing/v3/forms/{formId}).
+        :params form_id: the 'id' value
         """
-        url = f"{BASE_URL}/forms/v2/forms/{form_id}"
+        url = f"{BASE_URL}/marketing/v3/forms/{form_id}"
         response = self.get(url)
 
         return response
 
     def get_forms(self):
         """
-        Get all forms.
+        Get all forms (v3 Forms API, cursor-paged with paging.next.after) updated since the start date.
         """
-        url = f"{BASE_URL}/forms/v2/forms"
+        url = f"{BASE_URL}/marketing/v3/forms"
+        params = {'formTypes': 'hubspot'}
         replication_key = list(self.replication_keys['forms'])[0]
+        since = datetime.datetime.strptime(self.start_date_strf, self.START_DATE_FORMAT)
         records = []
 
-        response = self.get(url)
-        records.extend([record for record in response
-                        if record[replication_key] >= self.start_date])
+        while True:
+            response = self.get(url, params=params)
+            records.extend([record for record in response['results']
+                            if datetime.datetime.strptime(record[replication_key][:19], "%Y-%m-%dT%H:%M:%S") >= since])
+            after = ((response.get('paging') or {}).get('next') or {}).get('after')
+            if not after:
+                break
+            params['after'] = after
 
         return records
 
@@ -637,33 +644,27 @@ class TestClient():
 
     def get_subscription_changes(self, since='', pagination=False):
         """
-        Get all subscription_changes from 'since' date by paginating using 'hasMore' and 'offset'.
-        Default since date is one week ago
+        Get all subscription_changes (events API, one request chain per event type, cursor-paged with
+        paging.next.after) that occurred since 'since'. Default since date is the start date.
         """
         page_size = self.BaseTest.expected_metadata().get('subscription_changes',{}).get(self.BaseTest.EXPECTED_PAGE_SIZE)
-        url = f"{BASE_URL}/email/public/v1/subscriptions/timeline"
-        params = {'count': page_size}
+        url = f"{BASE_URL}/events/event-occurrences/2026-09"
         records = []
-        replication_key = list(self.replication_keys['subscription_changes'])[0]
         if not since:
             since = self.start_date_strf
 
         if not isinstance(since, datetime.datetime):
             since = datetime.datetime.strptime(since, self.START_DATE_FORMAT)
-        since = str(since.timestamp() * 1000).split(".")[0]
-        # copied overparams = {'properties': ["createdate", "hs_lastmodifieddate"]}
-        has_more = True
-        while has_more:
-            response = self.get(url, params=params)
-            has_more = response['hasMore']
-            params['offset'] = response['offset']
-            for record in response['timeline']:
-                # Future Testing TDL-16166 | Investigate difference between timestamp and startTimestamp
-                #                            this won't be feasible until BUG_TDL-14938 is addressed
-                if int(since) <= record['timestamp']:
-                    records.append(record)
-            if pagination and len(records) > page_size+10:
-                break
+        occurred_after = since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for event_type in ('e_communication_subscription_status_updated', 'e_communication_channel_consent_updated'):
+            params = {'eventType': event_type, 'occurredAfter': occurred_after, 'limit': page_size or 100}
+            while True:
+                response = self.get(url, params=params)
+                records.extend(response['results'])
+                after = ((response.get('paging') or {}).get('next') or {}).get('after')
+                if not after or (pagination and len(records) > (page_size or 100) + 10):
+                    break
+                params['after'] = after
 
         return records
 
@@ -1500,8 +1501,9 @@ class TestClient():
         # by default, a new subscription change will be created from a previous subscription change from one week ago as defined in the get
         if subscriptions == []:
             subscriptions = self.get_subscription_changes()
-        subscription_id_list = [[change.get('subscriptionId') for change in subscription['changes']]
-                                for subscription in subscriptions]
+        subscription_id_list = [[subscription['properties'].get('hs_subscription')]
+                                for subscription in subscriptions
+                                if subscription['properties'].get('hs_subscription')]
         count = 0
         email_records = []
         subscription_records = []
@@ -1516,7 +1518,7 @@ class TestClient():
                 data = {
                     "subscriptionStatuses": [
                         {
-                            "id": item[0],  # a_sub_id,
+                            "id": int(item[0]),  # a_sub_id,
                             "subscribed": True,
                             "optState": "OPT_IN",
                             "legalBasis": "PERFORMANCE_OF_CONTRACT",

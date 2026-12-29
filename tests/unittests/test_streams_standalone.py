@@ -2,7 +2,7 @@
 import calendar
 import datetime
 import unittest
-
+from unittest.mock import patch
 from tap_hubspot.client import get_url
 from helpers import (DATETIME, INTEGER, STRING, Script, bookmark, capture_singer, catalog_entry, fake_api, fake_schemas,
                      frozen_now, make_config, run_stream)
@@ -63,6 +63,56 @@ class TestDealPipelines(unittest.TestCase):
         _, output, _ = self.run_pipelines([pipeline("p", "2024-03-01T00:00:00.000Z")], alias="pipes")
         self.assertEqual(output.schemas, [("deal_pipelines", ["id"], ["updatedAt"], "pipes")])
         self.assertEqual(output.count("pipes"), 1)
+
+
+class TestDealPipelinesResponses(unittest.TestCase):
+    """The endpoint returns every pipeline in one response (no paging); anything else is not read as complete."""
+
+    def run_body(self, body, state=None):
+        entry = catalog_entry("deal_pipelines", {"id": STRING, "label": STRING, "updatedAt": DATETIME, "createdAt": DATETIME},
+                              replication_key="updatedAt")
+        with frozen_now(), fake_schemas(entry), capture_singer() as output, fake_api(request=Script(body)):
+            new_state = run_stream("deal_pipelines", {} if state is None else state, entry, config=CONFIG)
+        return new_state, output
+
+    def test_a_response_without_usable_results_fails_the_sync(self):
+        for name, body in [("missing", {}), ("null", {"results": None}), ("object", {"results": {}}),
+                           ("not an object", [])]:
+            with self.subTest(name), self.assertRaises(RuntimeError) as ctx:
+                self.run_body(body)
+            self.assertIn("Unexpected API response", str(ctx.exception))
+
+    def test_an_empty_results_list_is_a_valid_response(self):
+        new_state, output = self.run_body({"results": []})
+        self.assertEqual(output.count("deal_pipelines"), 0)
+        self.assertEqual(bookmark(new_state, "deal_pipelines", "updatedAt"), "2023-01-01T00:00:00.000000Z")
+
+    def test_a_next_page_is_not_silently_ignored(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_body({"results": [pipeline("p", "2024-03-01T00:00:00.000Z")], "paging": {"next": {"after": "2"}}})
+        self.assertIn("next page", str(ctx.exception))
+
+    def test_an_empty_paging_object_is_fine(self):
+        _, output = self.run_body({"results": [pipeline("p", "2024-03-01T00:00:00.000Z")], "paging": {}})
+        self.assertEqual(output.count("deal_pipelines"), 1)
+
+    def test_a_pipeline_without_updated_at_is_written_and_does_not_move_the_bookmark(self):
+        for name, updated in [("missing", None), ("null", "null")]:
+            row = pipeline("p", None)
+            if updated is None:
+                del row["updatedAt"]
+            with self.subTest(name), patch("tap_hubspot.streams.deal_pipelines.LOGGER") as logger:
+                new_state, output = self.run_body({"results": [row, pipeline("q", "2024-03-01T00:00:00.000Z")]})
+                self.assertEqual([r["id"] for r in output.of("deal_pipelines")], ["p", "q"])
+                self.assertEqual(bookmark(new_state, "deal_pipelines", "updatedAt"), "2024-03-01T00:00:00.000000Z")
+                logger.warning.assert_called_once()
+
+    def test_without_any_update_time_the_bookmark_stays_at_the_start(self):
+        row = pipeline("p", None)
+        del row["updatedAt"]
+        new_state, output = self.run_body({"results": [row]})
+        self.assertEqual(output.count("deal_pipelines"), 1)
+        self.assertEqual(bookmark(new_state, "deal_pipelines", "updatedAt"), "2023-01-01T00:00:00.000000Z")
 
 
 class TestWorkflows(unittest.TestCase):

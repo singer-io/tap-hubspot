@@ -1,34 +1,328 @@
 {
   "type": "object",
   "properties": {
-    "portalId": {
-      "type": ["null", "integer"]
+    "id": {
+      "type": "string"
     },
-    "dealId": {
-      "type": ["null", "integer"]
+    "createdAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
     },
-    "isDeleted": {
-      "type": ["null", "boolean"]
+    "updatedAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "archived": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "archivedAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "url": {
+      "type": [
+        "null",
+        "string"
+      ]
     },
     "associations": {
-      "type": ["null", "object"],
+      "type": [
+        "null",
+        "object"
+      ],
       "properties": {
-        "associatedVids": {
-          "type": ["null", "array"],
-          "items": {
-            "type": ["null", "integer"]
+        "contacts": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "properties": {
+            "results": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": [
+                  "null",
+                  "object"
+                ],
+                "properties": {
+                  "id": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "type": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "associationTypes": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "category": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        },
+                        "typeId": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        },
+                        "label": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "paging": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "next": {
+                  "type": [
+                    "null",
+                    "object"
+                  ],
+                  "properties": {
+                    "after": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "link": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
         },
-        "associatedCompanyIds": {
-          "type": ["null", "array"],
-          "items": {
-            "type": ["null", "integer"]
+        "companies": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "properties": {
+            "results": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": [
+                  "null",
+                  "object"
+                ],
+                "properties": {
+                  "id": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "type": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "associationTypes": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "category": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        },
+                        "typeId": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        },
+                        "label": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "paging": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "next": {
+                  "type": [
+                    "null",
+                    "object"
+                  ],
+                  "properties": {
+                    "after": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "link": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
         },
-        "associatedDealIds": {
-          "type": ["null", "array"],
-          "items": {
-            "type": ["null", "integer"]
+        "deals": {
+          "type": [
+            "null",
+            "object"
+          ],
+          "properties": {
+            "results": {
+              "type": [
+                "null",
+                "array"
+              ],
+              "items": {
+                "type": [
+                  "null",
+                  "object"
+                ],
+                "properties": {
+                  "id": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "type": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "associationTypes": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "category": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        },
+                        "typeId": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        },
+                        "label": {
+                          "type": [
+                            "null",
+                            "string"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "paging": {
+              "type": [
+                "null",
+                "object"
+              ],
+              "properties": {
+                "next": {
+                  "type": [
+                    "null",
+                    "object"
+                  ],
+                  "properties": {
+                    "after": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "link": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
