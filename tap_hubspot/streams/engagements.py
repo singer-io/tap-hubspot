@@ -19,6 +19,7 @@ class Engagements(BaseStream):
     replication_method = "INCREMENTAL"
     replication_keys = ["lastUpdated"]
 
+    # pylint: disable=too-many-statements
     def sync(self, state, parent_obj=None):
         mdata = self.metadata
         schema = self.load_schema()

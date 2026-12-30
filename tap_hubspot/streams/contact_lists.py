@@ -44,56 +44,51 @@ class ContactLists(BaseStream):
 
         sync_start_time = utils.now()
 
-        try:
-            for _option in sort_options:
-                body = {'count': 250, 'sort': _option}
-                with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
-                    has_more = True
-                    while has_more:
-                        data = self.client.post_search_endpoint(url, body).json()
+        for _option in sort_options:
+            body = {'count': 250, 'sort': _option}
+            with Transformer(UNIX_MILLISECONDS_INTEGER_DATETIME_PARSING) as bumble_bee:
+                has_more = True
+                while has_more:
+                    data = self.client.post_search_endpoint(url, body).json()
 
-                        for row in data["lists"]:
-                            record = bumble_bee.transform(
-                                lift_properties_and_versions(row),
-                                schema,
-                                mdata
+                    for row in data["lists"]:
+                        record = bumble_bee.transform(
+                            lift_properties_and_versions(row),
+                            schema,
+                            mdata
+                        )
+                        list_id = record['listId']
+
+                        if list_id in seen_list_ids:
+                            continue
+
+                        seen_list_ids.add(list_id)
+                        has_synced_data = True
+
+                        if record[bookmark_key] >= start:
+                            singer.write_record(
+                                "contact_lists",
+                                record,
+                                self.stream_alias,
+                                time_extracted=utils.now()
                             )
-                            list_id = record['listId']
 
-                            if list_id in seen_list_ids:
-                                continue
+                        if record[bookmark_key] >= max_bk_value:
+                            max_bk_value = record[bookmark_key]
 
-                            seen_list_ids.add(list_id)
-                            has_synced_data = True
+                        if list_memberships:
+                            state = list_memberships.sync(
+                                state,
+                                parent_obj=row
+                            )
 
-                            if record[bookmark_key] >= start:
-                                singer.write_record(
-                                    "contact_lists",
-                                    record,
-                                    self.stream_alias,
-                                    time_extracted=utils.now()
-                                )
+                    has_more = data.get('hasMore')
+                    body["offset"] = data["offset"]
 
-                            if record[bookmark_key] >= max_bk_value:
-                                max_bk_value = record[bookmark_key]
+            start = max_bk_value
 
-                            if list_memberships:
-                                state = list_memberships.sync(
-                                    state,
-                                    parent_obj=row
-                                )
-
-                        has_more = data.get('hasMore')
-                        body["offset"] = data["offset"]
-
-                start = max_bk_value
-
-            if list_memberships:
-                state = list_memberships.finish(state)
-
-        except Exception:
-            # Leave the child bookmark unfinalized so unfinished work can be replayed.
-            raise
+        if list_memberships:
+            state = list_memberships.finish(state)
 
         new_bookmark = min(
             utils.strptime_to_utc(max_bk_value),
