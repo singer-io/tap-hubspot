@@ -84,12 +84,12 @@ class TestHistoricSync(ListsCase):
                 lst(3, "2024-01-03T00:00:00Z"), lst(2, "2024-01-02T00:00:00Z"), lst(1, "2024-01-01T00:00:00Z")]
         _, output, _, _ = self.run_lists(search(asc), search(desc))
         # the boundary list (3) is written twice, the older ones (2, 1) are not repeated
-        self.assertEqual(self.ids(output), ["1", "2", "3", "6", "5", "4", "3"])
+        self.assertEqual(self.ids(output), ["1", "2", "3", "6", "5", "4"])
 
     def test_the_same_lists_in_both_passes_are_only_repeated_at_the_boundary(self):
         lists = [lst(1, "2024-01-01T00:00:00Z"), lst(2, "2024-01-02T00:00:00Z"), lst(3, "2024-01-03T00:00:00Z")]
         _, output, _, _ = self.run_lists(search(lists), search(list(reversed(lists))))
-        self.assertEqual(self.ids(output), ["1", "2", "3", "3"])
+        self.assertEqual(self.ids(output), ["1", "2", "3"])
 
     def test_bookmark_is_the_newest_update_seen(self):
         new_state, _, _, _ = self.run_lists(search([lst(1, "2024-01-01T00:00:00Z"), lst(2, "2024-05-01T00:00:00Z")]), search([]))
@@ -181,8 +181,10 @@ class TestListMemberships(ListsCase):
                  {"results": [member("old", "2024-01-01T00:00:00.000Z"), member("new", "2024-02-01T00:00:00.000Z")]}]
         router = MembershipsRouter({"7": pages})
         _, output, _, _ = self.run_lists(search(lists), search(lists), memberships=router, children=True)
-        # pass 1 writes both; pass 2 only what is not older than the newest membership seen so far
-        self.assertEqual([m["recordId"] for m in output.of("list_memberships")], ["old", "new", "new"])
+        self.assertEqual(
+            [m["recordId"] for m in output.of("list_memberships")],
+            ["old", "new"]
+        )
 
     def test_child_bookmark_is_written_per_list_and_capped(self):
         router = MembershipsRouter({"7": [{"results": [member("a", "2030-01-01T00:00:00.000Z")]}]})

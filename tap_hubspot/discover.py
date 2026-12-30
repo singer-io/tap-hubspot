@@ -85,9 +85,9 @@ def discover_schemas(client):
         LOGGER.info('Loading schema for %s', stream.tap_stream_id)
         try:
             schema, mdata = load_discovered_schema(stream, client)
-            result['streams'].append({'stream': stream.tap_stream_id,
-                                      'tap_stream_id': stream.tap_stream_id,
+            result['streams'].append({'tap_stream_id': stream.tap_stream_id,
                                       'schema': schema,
+                                      'stream': stream.tap_stream_id,
                                       'metadata': mdata})
         except SourceUnavailableException as ex:
             # Skip the discovery mode on the streams were the required scopes are missing
