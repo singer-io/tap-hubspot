@@ -1,238 +1,80 @@
 {
-    "type": "object",
-    "properties": {
-        "deletedAt": {
-            "type": ["null", "integer"]
-        },
-        "portalId": {
-            "type": ["null", "integer"]
-        },
-        "guid": {
-            "type": ["null", "string"]
-        },
-        "name": {
-            "type": ["null", "string"]
-        },
-        "action": {
-            "type": ["null", "string"]
-        },
-        "captchaVersion": {
-            "type": ["null", "string"]
-        },
-        "spamNotificationsRecipients": {
-            "type": ["null", "string"]
-        },
-        "spamNotificationsEnabled": {
-            "type": ["null", "string"]
-        },
-        "method": {
-            "type": ["null", "string"]
-        },
-        "cssClass": {
-            "type": ["null", "string"]
-        },
-        "redirect": {
-            "type": ["null", "string"]
-        },
-        "submitText": {
-            "type": ["null", "string"]
-        },
-        "followUpId": {
-            "type": ["null", "string"]
-        },
-        "notifyRecipients": {
-            "type": ["null", "string"]
-        },
-        "leadNurturingCampaignId": {
-            "type": ["null", "string"]
-        },
-        "formFieldGroups": {
-            "type": ["null", "array"],
-            "items": {
-              "type": ["null", "object"],
-                "properties": {
-                    "fields": {
-                        "type": ["null", "array"],
-                        "items": {
-                          "type": ["null", "object"],
-                            "properties": {
-                                "name": {
-                                    "type": ["null", "string"]
-                                },
-                                "label": {
-                                    "type": ["null", "string"]
-                                },
-                                "type": {
-                                    "type": ["null", "string"]
-                                },
-                                "fieldType": {
-                                    "type": ["null", "string"]
-                                },
-                                "description": {
-                                    "type": ["null", "string"]
-                                },
-                                "groupName": {
-                                    "type": ["null", "string"]
-                                },
-                                "displayOrder": {
-                                    "type": ["null", "integer"]
-                                },
-                                "required": {
-                                    "type": ["null", "boolean"]
-                                },
-                                "validation": {
-                                    "type": ["null", "object"],
-                                    "properties": {
-                                        "name": {
-                                            "type": ["null", "string"]
-                                        },
-                                        "message": {
-                                            "type": ["null", "string"]
-                                        },
-                                        "data": {
-                                            "type": ["null", "string"]
-                                        },
-                                        "useDefaultBlockList": {
-                                            "type": ["null", "boolean"]
-                                        },
-                                        "blockedEmailAddresses": {
-                                            "type": ["null", "array"],
-                                            "items": {
-                                                "type": ["null", "string"]
-                                            }
-                                        }
-                                    }
-                                },
-                                "enabled": {
-                                    "type": ["null", "boolean"]
-                                },
-                                "hidden": {
-                                    "type": ["null", "boolean"]
-                                },
-                                "defaultValue": {
-                                    "type": ["null", "string"]
-                                },
-                                "isSmartField": {
-                                    "type": ["null", "boolean"]
-                                },
-                                "unselectedLabel": {
-                                    "type": ["null", "string"]
-                                },
-                                "placeholder": {
-                                    "type": ["null", "string"]
-                                },
-                                "labelHidden": {
-                                    "type": ["null", "boolean"]
-                                },
-                                "options": {
-                                    "type": ["null", "array"],
-                                    "items": {
-                                        "type": ["null", "object"],
-                                        "properties": {
-                                            "description": {
-                                                "type": ["null", "string"]
-                                            },
-                                            "displayOrder": {
-                                                "type": ["null", "integer"]
-                                            },
-                                            "doubleData": {
-                                                "type": ["null", "number"]
-                                            },
-                                            "hidden" : {
-                                                "type": ["null", "boolean"]
-                                            },
-                                            "label": {
-                                                "type": ["null", "string"]
-                                            },
-                                            "readOnly": {
-                                                "type": ["null", "boolean"]
-                                            },
-                                            "value": {
-                                                "type": ["null", "string"]
-                                            }
-                                        }
-                                    }
-                                },
-                                "selectedOptions": {
-                                    "type": ["null", "array"],
-                                    "items": {
-                                        "type" : ["null", "string"]
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    "default": {
-                        "type": ["null", "boolean"]
-                    },
-                    "isSmartGroup": {
-                        "type": ["null", "boolean"]
-                    },
-                    "richText": {
-                        "type": ["null", "object"],
-                        "properties": {
-                            "content": {
-                                "type": ["null", "string"]
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        "createdAt": {
-            "type": ["null", "string"],
-            "format": "date-time"
-        },
-        "updatedAt": {
-            "type": ["null", "string"],
-            "format": "date-time"
-        },
-        "performableHtml": {
-            "type": ["null", "string"]
-        },
-        "migratedFrom": {
-            "type": ["null", "string"]
-        },
-        "ignoreCurrentValues": {
-            "type": ["null", "boolean"]
-        },
-        "deletable": {
-            "type": ["null", "boolean"]
-        },
-        "inlineMessage": {
-            "type": ["null", "string"]
-        },
-        "tmsId": {
-            "type": ["null", "string"]
-        },
-        "captchaEnabled": {
-            "type": ["null", "boolean"]
-        },
-        "campaignGuid": {
-            "type": ["null", "string"]
-        },
-        "cloneable": {
-            "type": ["null", "boolean"]
-        },
-        "editable": {
-            "type": ["null", "boolean"]
-        },
-        "formType": {
-            "type": ["null", "string"]
-        },
-        "metaData": {
-            "type": ["null", "array"],
-            "items": {
-                "type": ["null", "object"],
-                "properties": {
-                    "name": {
-                        "type": ["null", "string"]
-                    },
-                    "value": {
-                        "type": ["null", "string"]
-                    }
-                }
-            }
-        }
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "formType": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "createdAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "updatedAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "archived": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "archivedAt": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "configuration": {
+      "type": [
+        "null",
+        "object"
+      ]
+    },
+    "displayOptions": {
+      "type": [
+        "null",
+        "object"
+      ]
+    },
+    "fieldGroups": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": [
+          "null",
+          "object"
+        ]
+      }
+    },
+    "legalConsentOptions": {
+      "type": [
+        "null",
+        "object"
+      ]
     }
+  }
 }

@@ -1,33 +1,33 @@
 #!/usr/bin/env python
 
-from setuptools import setup
+from setuptools import find_packages, setup
 
 setup(name='tap-hubspot',
-      version='5.0.0',
+      version='6.0.0',
       description='Singer.io tap for extracting data from the HubSpot API',
       author='Stitch',
       url='http://singer.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
       py_modules=['tap_hubspot'],
       install_requires=[
-          'attrs==16.3.0',
-          'singer-python==5.15.0',
+          'singer-python==6.9.0',
           'requests==2.34.2',
-          'backoff==1.10.0',
+          'backoff==2.2.1',
       ],
       extras_require= {
           'dev': [
               'pylint',
-              'nose',
+              'pytest',
+              'coverage',
           ]
       },
       entry_points='''
           [console_scripts]
           tap-hubspot=tap_hubspot:main
       ''',
-      packages=['tap_hubspot'],
+      packages=find_packages(),
       package_data = {
-          'tap_hubspot/schemas': [
+          'tap_hubspot': [
                 "schemas/*.json",
                 "schemas/shared/*.json"
               ]
