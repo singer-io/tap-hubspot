@@ -5,14 +5,8 @@ from tap_tester.base_suite_tests.all_fields_test import AllFieldsTest
 class HubspotDiscoveryTest(AllFieldsTest, HubspotBaseTest):
     """Ensure running the tap with all streams and fields selected results in
     the replication of all fields."""
-    KNOWN_EXTRA_FIELDS = {
-        'deals': {
-            'property_hs_date_entered_1258834',
-            'property_hs_time_in_example_stage1660743867503491_315775040',
-        },
-    }
 
-    KNOWN_MISSING_FIELDS = {
+    MISSING_FIELDS = {
         'contacts': {
             'objectWriteTraceId',
         },
